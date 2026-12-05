@@ -40,6 +40,7 @@ pub enum AttachMode {
 pub enum Action {
     Attach(AttachMode),
     Share,
+    ShareForReconnect,
     Detach,
     Unshare(String),
 }
@@ -54,9 +55,14 @@ pub enum Job {
     Change(Change),
 }
 
+pub enum ChangeOutcome {
+    Notice(String),
+    SharedForReconnect { guid: String, description: String },
+}
+
 pub struct Reply {
     pub snapshot: Snapshot,
-    pub outcome: Option<Result<String, String>>,
+    pub outcome: Option<Result<ChangeOutcome, String>>,
 }
 
 pub fn start() -> io::Result<(Sender<Job>, Receiver<Reply>)> {
@@ -82,20 +88,34 @@ pub fn start() -> io::Result<(Sender<Job>, Receiver<Reply>)> {
     Ok((send_job, replies))
 }
 
-fn apply(change: Change) -> Result<String, String> {
+fn apply(change: Change) -> Result<ChangeOutcome, String> {
     let usbipd = usbipd_path()?;
     match change.action {
-        Action::Attach(mode) => attach(&usbipd, &change.instance_id, mode),
-        Action::Share => {
+        Action::Attach(mode) => {
+            attach(&usbipd, &change.instance_id, mode).map(ChangeOutcome::Notice)
+        }
+        action @ (Action::Share | Action::ShareForReconnect) => {
             let mut device = find_device(&usbipd, &change.instance_id)?;
             if device.persisted_guid.is_none() {
                 request_admin(SHARE_FLAG, &change.instance_id)?;
                 device = find_shared_device(&usbipd, &change.instance_id)?;
             }
+            if matches!(action, Action::ShareForReconnect) {
+                let guid = device
+                    .share_guid()
+                    .ok_or("设备已共享，无法获取有效的共享记录。")?;
+                return Ok(ChangeOutcome::SharedForReconnect {
+                    guid: guid.to_owned(),
+                    description: device.description,
+                });
+            }
             if device.attached() {
                 return Err("设备已接入，请重新选择目标状态。".into());
             }
-            Ok(format!("{} 已共享。", device.description))
+            Ok(ChangeOutcome::Notice(format!(
+                "{} 已共享。",
+                device.description
+            )))
         }
         Action::Detach => {
             let device = find_device(&usbipd, &change.instance_id)?;
@@ -108,7 +128,10 @@ fn apply(change: Change) -> Result<String, String> {
             } else {
                 "，可以在 Windows 使用。"
             };
-            Ok(format!("{} 已断开{details}", device.description))
+            Ok(ChangeOutcome::Notice(format!(
+                "{} 已断开{details}",
+                device.description
+            )))
         }
         Action::Unshare(guid) => {
             let device = find_device(&usbipd, &change.instance_id)?;
@@ -116,7 +139,10 @@ fn apply(change: Change) -> Result<String, String> {
                 return Err("共享记录已变化，请重新选择设备。".into());
             }
             request_admin(UNSHARE_FLAG, &guid)?;
-            Ok(format!("{} 已取消共享。", device.description))
+            Ok(ChangeOutcome::Notice(format!(
+                "{} 已取消共享。",
+                device.description
+            )))
         }
     }
 }

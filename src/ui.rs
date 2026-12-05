@@ -293,6 +293,7 @@ fn state_row(app: &App, device: &Device, width: usize) -> Line {
         ("    ", "  ", "  │  ")
     };
     let enabled = app.reconnect_enabled(device);
+    let actual = device.state();
     let highlighted = app.highlighted_choice(device);
     let mut row = Line::new(indent, Color::Reset);
     for (index, choice) in DeviceChoice::ALL.into_iter().enumerate() {
@@ -317,12 +318,18 @@ fn state_row(app: &App, device: &Device, width: usize) -> Line {
                 (false, false) => "重连 关",
             },
         };
-        if choice == highlighted {
-            row.add(format!("[{label}]"), Color::Cyan);
-        } else if choice.available(device) {
-            row.add(label, Color::Reset);
+        let inactive = matches!(choice, DeviceChoice::State(state) if state != actual);
+        let color = if inactive || !choice.available(device) {
+            Color::DarkGrey
         } else {
-            row.add(label, Color::DarkGrey);
+            Color::Reset
+        };
+        if choice == highlighted {
+            row.add("[", Color::Cyan);
+        }
+        row.add(label, color);
+        if choice == highlighted {
+            row.add("]", Color::Cyan);
         }
     }
     row

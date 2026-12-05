@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::backend::{self, Action, AttachMode, Change, Job, Reply, Snapshot};
+use crate::backend::{self, Action, AttachMode, Change, ChangeOutcome, Job, Reply, Snapshot};
 use crate::device::{Device, DeviceState};
 
 const REFRESH_PERIOD: Duration = Duration::from_secs(2);
@@ -27,8 +27,12 @@ impl DeviceChoice {
     pub fn available(self, device: &Device) -> bool {
         match self {
             Self::State(state) if state == device.state() => true,
-            Self::State(DeviceState::Unshared) | Self::Reconnect => device.share_guid().is_some(),
+            Self::State(DeviceState::Unshared) => device.share_guid().is_some(),
             Self::State(DeviceState::Shared | DeviceState::Attached) => device.bus().is_some(),
+            Self::Reconnect => {
+                device.share_guid().is_some()
+                    || device.state() == DeviceState::Unshared && device.bus().is_some()
+            }
         }
     }
 }
@@ -125,7 +129,19 @@ impl App {
         }
         if let Some(outcome) = reply.outcome {
             match outcome {
-                Ok(notice) => self.report(notice, false),
+                Ok(ChangeOutcome::Notice(notice)) => self.report(notice, false),
+                Ok(ChangeOutcome::SharedForReconnect { guid, description }) => {
+                    if reply.snapshot.usb.as_ref().is_ok_and(|devices| {
+                        !devices
+                            .iter()
+                            .any(|device| device.share_guid() == Some(guid.as_str()))
+                    }) {
+                        self.report("共享记录已变化，请重新开启自动重连。".into(), true);
+                    } else {
+                        self.enable_reconnect(guid);
+                        self.report(format!("{description} 已共享并开启自动重连。"), false);
+                    }
+                }
                 Err(error) => self.report(error, true),
             }
         }
@@ -293,10 +309,7 @@ impl App {
             DeviceChoice::State(DeviceState::Unshared) => self.unshare(),
             DeviceChoice::State(DeviceState::Shared) => self.set_shared(),
             DeviceChoice::State(DeviceState::Attached) => self.attach(),
-            DeviceChoice::Reconnect => {
-                self.toggle_reconnect();
-                Ok(())
-            }
+            DeviceChoice::Reconnect => self.toggle_reconnect(),
         }
     }
 
@@ -371,26 +384,34 @@ impl App {
         self.submit(change, "正在取消共享…")
     }
 
-    fn toggle_reconnect(&mut self) {
-        let Some(guid) = self
-            .selected_device()
-            .and_then(Device::share_guid)
-            .map(str::to_owned)
-        else {
-            return;
+    fn toggle_reconnect(&mut self) -> io::Result<()> {
+        let Some(device) = self.selected_device() else {
+            return Ok(());
+        };
+        let Some(guid) = device.share_guid().map(str::to_owned) else {
+            let change = Change {
+                instance_id: device.instance_id.clone(),
+                action: Action::ShareForReconnect,
+            };
+            return self.submit(change, "正在共享设备以开启自动重连…");
         };
         if self.reconnect.remove(&guid).is_some() {
             self.report("自动重连已关闭。".into(), false);
         } else {
-            self.reconnect.insert(
-                guid,
-                Retry {
-                    next_attempt: Instant::now(),
-                    failures: 0,
-                },
-            );
+            self.enable_reconnect(guid);
             self.report("已开启自动重连，本次运行有效。".into(), false);
         }
+        Ok(())
+    }
+
+    fn enable_reconnect(&mut self, guid: String) {
+        self.reconnect.insert(
+            guid,
+            Retry {
+                next_attempt: Instant::now(),
+                failures: 0,
+            },
+        );
     }
 
     fn submit(&mut self, change: Change, notice: &str) -> io::Result<()> {
@@ -484,7 +505,7 @@ mod tests {
         updates: &Sender<Reply>,
         devices: Vec<Device>,
         wsl_ready: bool,
-        outcome: Option<Result<String, String>>,
+        outcome: Option<Result<ChangeOutcome, String>>,
     ) {
         assert!(
             updates
@@ -528,7 +549,7 @@ mod tests {
                         usb: Ok(Vec::new()),
                         wsl_ready: Ok(()),
                     },
-                    outcome: Some(Ok("已接入。".into())),
+                    outcome: Some(Ok(ChangeOutcome::Notice("已接入。".into()))),
                 })
                 .unwrap();
             assert!(app.tick().unwrap());
@@ -589,6 +610,100 @@ mod tests {
             requests.try_recv().unwrap(),
             Job::Change(Change { instance_id, action: Action::Share }) if instance_id == CHOSEN
         ));
+    }
+
+    #[test]
+    fn first_reconnect_uses_the_confirmed_share_after_a_refresh_error() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        update(
+            &mut app,
+            &updates,
+            vec![
+                serial(CHOSEN, None, Some("1-1"), false),
+                serial(OTHER, Some(OTHER_SHARE), Some("1-2"), false),
+            ],
+            false,
+            None,
+        );
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Right);
+        }
+        assert_eq!(app.preview, Some(DeviceChoice::Reconnect));
+        assert!(requests.try_recv().is_err());
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Job::Change(Change { instance_id, action: Action::ShareForReconnect })
+                if instance_id == CHOSEN
+        ));
+        assert!(app.reconnect.is_empty());
+        press(&mut app, KeyCode::Down);
+
+        updates
+            .send(Reply {
+                snapshot: Snapshot {
+                    usb: Err("暂时无法读取设备列表。".into()),
+                    wsl_ready: Ok(()),
+                },
+                outcome: Some(Ok(ChangeOutcome::SharedForReconnect {
+                    guid: CHOSEN_SHARE.into(),
+                    description: "USB-SERIAL CH340".into(),
+                })),
+            })
+            .unwrap();
+        assert!(!app.tick().unwrap());
+        assert!(requests.try_recv().is_err());
+
+        update(
+            &mut app,
+            &updates,
+            vec![
+                serial(CHOSEN, Some(CHOSEN_SHARE), Some("3-4"), false),
+                serial(OTHER, Some(OTHER_SHARE), Some("1-2"), false),
+            ],
+            true,
+            None,
+        );
+        assert_eq!(app.selected.as_deref(), Some(OTHER));
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Job::Change(Change { instance_id, action: Action::Attach(AttachMode::Reconnect(guid)) })
+                if instance_id == CHOSEN && guid == CHOSEN_SHARE
+        ));
+    }
+
+    #[test]
+    fn first_reconnect_stays_off_when_sharing_is_cancelled() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, None, Some("1-1"), false)],
+            true,
+            None,
+        );
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Right);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Job::Change(Change {
+                action: Action::ShareForReconnect,
+                ..
+            })
+        ));
+
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, None, Some("1-1"), false)],
+            true,
+            Some(Err("已取消管理员授权。".into())),
+        );
+        assert!(app.reconnect.is_empty());
+        assert!(app.error);
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
@@ -776,14 +891,14 @@ mod tests {
             &updates,
             vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), true)],
             true,
-            Some(Ok("attached".into())),
+            Some(Ok(ChangeOutcome::Notice("attached".into()))),
         );
         update(
             &mut app,
             &updates,
             vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), false)],
             true,
-            Some(Ok("detached".into())),
+            Some(Ok(ChangeOutcome::Notice("detached".into()))),
         );
         assert!(!app.reconnect_enabled(app.selected_device().unwrap()));
         assert!(requests.try_recv().is_err());
