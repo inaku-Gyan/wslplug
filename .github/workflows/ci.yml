@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      release-version:
+        type: string
+    outputs:
+      artifact-id:
+        value: ${{ jobs.check.outputs.artifact-id }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release executable
+        run: cargo build --locked --release --target $env:RUST_TARGET
+
+      - name: Verify crate package
+        if: inputs.release-version != ''
+        run: cargo publish --dry-run --locked
+
+      - name: Check executable version and pack ZIP
+        if: inputs.release-version != ''
+        env:
+          RELEASE_VERSION: ${{ inputs.release-version }}
+        run: |
+          $exe = "target/$env:RUST_TARGET/release/wslplug.exe"
+          $helpText = @(& $exe --help)
+          if ($LASTEXITCODE -ne 0 -or $helpText[0] -cne "wslplug $env:RELEASE_VERSION") {
+            throw "wslplug.exe --help did not report version $env:RELEASE_VERSION."
+          }
+
+          $name = "wslplug-$env:RUST_TARGET"
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Path $stage, 'dist' | Out-Null
+          Copy-Item -LiteralPath $exe, 'README.md', 'LICENSE' -Destination $stage
+          $archive = "$name.zip"
+          Compress-Archive -LiteralPath $stage -DestinationPath "dist/$archive"
+          $hash = (Get-FileHash -LiteralPath "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist/SHA256SUMS'), "$hash  $archive`n")
+
+      - name: Upload release files
+        id: upload
+        if: inputs.release-version != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-windows-x64-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30

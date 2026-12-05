@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Windows terminal UI for forwarding USB devices to WSL 2"
 license = "MIT"
+repository = "https://github.com/inaku-Gyan/wslplug"
 
 [target.'cfg(windows)'.dependencies]
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }

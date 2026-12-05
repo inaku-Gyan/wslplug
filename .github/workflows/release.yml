@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.ref_name }}
+
+jobs:
+  validate:
+    if: vars.WSLPLUG_AUTO_RELEASE == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check tag version and source commit
+        id: tag
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 |
+            jq -er '.packages[] | select(.name == "wslplug") | .version')
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo "Expected tag v$version, got $RELEASE_TAG." >&2
+            exit 1
+          fi
+
+          tag_ref="refs/tags/$RELEASE_TAG"
+          if [[ $(git cat-file -t "$tag_ref") != tag ]]; then
+            echo "Release tags must be annotated tags." >&2
+            exit 1
+          fi
+
+          commit=$(git rev-parse HEAD)
+          if [[ "$commit" != "$(git rev-parse "${GITHUB_SHA}^{commit}")" ||
+                "$commit" != "$(git rev-parse "${tag_ref}^{commit}")" ]]; then
+            echo "The tag and triggering commit must match the checkout." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "The release commit must be reachable from origin/main." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+    with:
+      release-version: ${{ needs.validate.outputs.version }}
+
+  publish-crate:
+    needs: [validate, check]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for an already published crate
+        id: registry
+        run: |
+          checksum=$(curl --fail --silent --show-error --retry 3 https://index.crates.io/ws/lp/wslplug |
+            jq -r --arg version "$RELEASE_VERSION" '
+              select(.vers == $version) |
+              if .yanked then error("Release version is yanked") else .cksum end
+            ')
+          if [[ -n "$checksum" ]]; then
+            cargo package --locked --no-verify
+            printf '%s  %s\n' "$checksum" "target/package/wslplug-$RELEASE_VERSION.crate" | sha256sum --check
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Get crates.io token via OIDC
+        id: auth
+        if: steps.registry.outputs.published != 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish crate
+        if: steps.registry.outputs.published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
+
+  publish-github:
+    needs: [validate, check, publish-crate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.check.outputs.artifact-id }}
+          path: dist
+
+      - name: Publish GitHub Release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          prerelease=false
+          draft_flags=()
+          publish_flags=(--latest)
+          if [[ "${RELEASE_VERSION%%+*}" == *-* ]]; then
+            prerelease=true
+            draft_flags=(--prerelease)
+            publish_flags=(--prerelease --latest=false)
+          fi
+
+          release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -cs --arg tag "$RELEASE_TAG" '
+              [.[][] | select(.tag_name == $tag)] |
+              if length > 1 then error("Multiple releases match the tag") else .[] end
+            ')
+          if [[ -z "$release" ]]; then
+            gh release create "$RELEASE_TAG" --draft --verify-tag --notes-from-tag \
+              --title "$RELEASE_TAG" "${draft_flags[@]}"
+            release=$(printf '{"draft":true,"prerelease":%s,"assets":[]}' "$prerelease")
+          fi
+          draft=$(jq -r '.draft' <<< "$release")
+          if [[ $(jq -r '.prerelease' <<< "$release") != "$prerelease" ]]; then
+            echo "The existing release has a different prerelease setting." >&2
+            exit 1
+          fi
+
+          for asset in wslplug-x86_64-pc-windows-msvc.zip SHA256SUMS; do
+            uploaded=$(jq -c --arg name "$asset" '.assets[] | select(.name == $name)' <<< "$release")
+            state=$(jq -r '.state' <<< "$uploaded")
+            if [[ "$draft" == true && -z "$uploaded" ]]; then
+              gh release upload "$RELEASE_TAG" "$asset"
+            elif [[ "$draft" == true && "$state" == starter ]]; then
+              gh release upload "$RELEASE_TAG" "$asset" --clobber
+            else
+              local_hash=$(sha256sum -- "$asset" | cut -d ' ' -f 1)
+              if [[ "$state" != uploaded || $(jq -r '.digest' <<< "$uploaded") != "sha256:$local_hash" ]]; then
+                echo "The existing release asset $asset is missing or has a different checksum." >&2
+                exit 1
+              fi
+            fi
+          done
+
+          if [[ "$draft" == true ]]; then
+            gh release edit "$RELEASE_TAG" --tag "$RELEASE_TAG" --verify-tag --draft=false "${publish_flags[@]}"
+          fi
