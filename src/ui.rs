@@ -8,7 +8,7 @@ use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlt
 use crossterm::{execute, queue};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, DeviceChoice};
+use crate::app::{App, DeviceSwitch};
 use crate::device::{Device, DeviceState};
 
 const QUIT_HINT: &str = "Q / Esc / Ctrl+C 退出";
@@ -198,14 +198,22 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
                 .map(|part| Line::new(part, Color::Grey)),
         );
     }
-    let message = if app.reconnecting() {
-        " 正在自动接入 WSL 2…"
+    let unavailable =
+        device.and_then(|device| app.switch_unavailable_reason(device, app.focused_switch()));
+    let (message, tone) = if let Some(reason) = unavailable {
+        (reason, Color::Yellow)
+    } else if app.error {
+        (app.notice.as_str(), Color::Red)
+    } else if app.reconnecting() {
+        (" 正在自动接入 WSL 2…", Color::Grey)
     } else if app.notice.is_empty() {
-        wsl.as_ref().err().map(String::as_str).unwrap_or("")
+        (
+            wsl.as_ref().err().map(String::as_str).unwrap_or(""),
+            Color::Grey,
+        )
     } else {
-        &app.notice
+        (app.notice.as_str(), Color::Grey)
     };
-    let tone = if app.error { Color::Red } else { Color::Grey };
     let message_lines = wrap(message, width);
     let message_rows = if height >= 15 { 2 } else { 1 };
     let message_rows = message_rows.min(info_room).min(message_lines.len());
@@ -235,7 +243,7 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
             let selected = index == Some(index_in_list);
             show_device(&mut screen, app, item, selected, narrow, width);
             if selected {
-                screen.push(state_row(app, item, width));
+                screen.push(switch_row(app, item, width));
             }
         }
     }
@@ -321,53 +329,39 @@ fn show_device(
     }
 }
 
-fn state_row(app: &App, device: &Device, width: usize) -> Line {
-    let compact = width < 40;
-    let (indent, gap, divider) = if compact {
-        (" ", " ", " │ ")
+fn switch_row(app: &App, device: &Device, width: usize) -> Line {
+    let (indent, gap, spacing) = if width < 36 {
+        (" ", " ", "")
     } else {
-        ("    ", "  ", "  │  ")
+        ("    ", "  ", " ")
     };
-    let enabled = app.reconnect_enabled(device);
-    let actual = device.state();
-    let highlighted = app.highlighted_choice(device);
+    let focused = app.focused_switch();
     let mut row = Line::new(indent, Color::Reset);
-    for (index, choice) in DeviceChoice::ALL.into_iter().enumerate() {
+    for (index, switch) in DeviceSwitch::ALL.into_iter().enumerate() {
         if index > 0 {
-            let separator = if choice == DeviceChoice::Reconnect {
-                divider
-            } else {
-                gap
-            };
-            row.add(separator, Color::Grey);
+            row.add(gap, Color::Reset);
         }
-        let label = match choice {
-            DeviceChoice::State(DeviceState::Unshared) => "未共享",
-            DeviceChoice::State(DeviceState::Shared) if compact => "共享",
-            DeviceChoice::State(DeviceState::Attached) if compact => "接入",
-            DeviceChoice::State(DeviceState::Shared) => "已共享",
-            DeviceChoice::State(DeviceState::Attached) => "已接入",
-            DeviceChoice::Reconnect => match (compact, enabled) {
-                (true, true) => "重连开",
-                (true, false) => "重连关",
-                (false, true) => "重连 开",
-                (false, false) => "重连 关",
-            },
+        let label = match switch {
+            DeviceSwitch::Share => "共享",
+            DeviceSwitch::Attach => "接入",
+            DeviceSwitch::Reconnect => "重连",
         };
-        let inactive = match choice {
-            DeviceChoice::State(state) => state != actual,
-            DeviceChoice::Reconnect => !enabled,
-        };
-        let color = if inactive || !choice.available(device) {
+        let enabled = app.switch_enabled(device, switch);
+        let unavailable = app.switch_unavailable_reason(device, switch).is_some();
+        let value = if enabled { "开" } else { "关" };
+        let marker = if unavailable { "×" } else { "" };
+        let color = if unavailable {
             Color::DarkGrey
+        } else if enabled {
+            Color::Green
         } else {
-            Color::Reset
+            Color::Grey
         };
-        if choice == highlighted {
+        if switch == focused {
             row.add("[", Color::Cyan);
         }
-        row.add(label, color);
-        if choice == highlighted {
+        row.add(format!("{marker}{label}{spacing}{value}"), color);
+        if switch == focused {
             row.add("]", Color::Cyan);
         }
     }
@@ -399,7 +393,7 @@ fn device_detail(app: &App, device: &Device) -> String {
 }
 
 fn footer(width: usize) -> Vec<Line> {
-    let navigation = "↑↓ 设备  ←→ 状态  Enter 应用";
+    let navigation = "↑↓ 设备  ←→ 开关  Enter 切换";
     let shortcuts = format!("R 刷新 {QUIT_HINT}");
     if navigation.width() + 2 + shortcuts.width() <= width {
         vec![Line::new(format!("{navigation}  {shortcuts}"), Color::Grey)]

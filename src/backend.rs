@@ -109,9 +109,6 @@ fn apply(change: Change) -> Result<ChangeOutcome, String> {
                     description: device.description,
                 });
             }
-            if device.attached() {
-                return Err("设备已接入，请重新选择目标状态。".into());
-            }
             Ok(ChangeOutcome::Notice(format!(
                 "{} 已共享。",
                 device.description

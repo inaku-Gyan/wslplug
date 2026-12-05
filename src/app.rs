@@ -6,40 +6,24 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::backend::{self, Action, AttachMode, Change, ChangeOutcome, Job, Reply, Snapshot};
-use crate::device::{Device, DeviceState};
+use crate::device::Device;
 
 const REFRESH_PERIOD: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeviceChoice {
-    State(DeviceState),
+pub enum DeviceSwitch {
+    Share,
+    Attach,
     Reconnect,
 }
 
-impl DeviceChoice {
-    pub const ALL: [Self; 4] = [
-        Self::State(DeviceState::Unshared),
-        Self::State(DeviceState::Shared),
-        Self::State(DeviceState::Attached),
-        Self::Reconnect,
-    ];
-
-    pub fn available(self, device: &Device) -> bool {
-        match self {
-            Self::State(state) if state == device.state() => true,
-            Self::State(DeviceState::Unshared) => device.share_guid().is_some(),
-            Self::State(DeviceState::Shared | DeviceState::Attached) => device.bus().is_some(),
-            Self::Reconnect => {
-                device.share_guid().is_some()
-                    || device.state() == DeviceState::Unshared && device.bus().is_some()
-            }
-        }
-    }
+impl DeviceSwitch {
+    pub const ALL: [Self; 3] = [Self::Share, Self::Attach, Self::Reconnect];
 }
 
 enum Pending {
     Refresh,
-    Manual,
+    Manual { stop_reconnect: Option<String> },
     Reconnect(String),
 }
 
@@ -53,7 +37,7 @@ pub struct App {
     pub selected: Option<String>,
     pub notice: String,
     pub error: bool,
-    preview: Option<DeviceChoice>,
+    focused_switch: DeviceSwitch,
     reconnect: HashMap<String, Retry>,
     initial_selection: bool,
     quitting: bool,
@@ -78,7 +62,7 @@ impl App {
             selected: None,
             notice: String::new(),
             error: false,
-            preview: None,
+            focused_switch: DeviceSwitch::Share,
             reconnect: HashMap::new(),
             initial_selection: false,
             quitting: false,
@@ -116,8 +100,8 @@ impl App {
 
     fn update(&mut self, reply: Reply) {
         let pending = self.pending.pop_front();
-        if let Some(Pending::Reconnect(guid)) = pending
-            && let Some(retry) = self.reconnect.get_mut(&guid)
+        if let Some(Pending::Reconnect(guid)) = &pending
+            && let Some(retry) = self.reconnect.get_mut(guid)
         {
             retry.failures = if reply.outcome.as_ref().is_some_and(Result::is_err) {
                 (retry.failures + 1).min(5)
@@ -126,6 +110,13 @@ impl App {
             };
             retry.next_attempt =
                 Instant::now() + Duration::from_secs((2 << retry.failures).min(30));
+        }
+        if let Some(Pending::Manual {
+            stop_reconnect: Some(guid),
+        }) = pending
+            && reply.outcome.as_ref().is_some_and(Result::is_ok)
+        {
+            self.reconnect.remove(&guid);
         }
         if let Some(outcome) = reply.outcome {
             match outcome {
@@ -178,10 +169,6 @@ impl App {
             }
         }
         self.snapshot = reply.snapshot;
-        self.preview = self.preview.filter(|choice| {
-            self.selected_device()
-                .is_some_and(|device| choice.available(device))
-        });
     }
 
     fn try_reconnect(&mut self, now: Instant) -> io::Result<()> {
@@ -228,9 +215,9 @@ impl App {
         match key.code {
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
-            KeyCode::Left => self.move_preview(-1),
-            KeyCode::Right => self.move_preview(1),
-            KeyCode::Enter if key.kind == KeyEventKind::Press => self.apply_preview()?,
+            KeyCode::Left => self.move_switch(-1),
+            KeyCode::Right => self.move_switch(1),
+            KeyCode::Enter if key.kind == KeyEventKind::Press => self.toggle_switch()?,
             KeyCode::Esc if key.kind == KeyEventKind::Press => self.quit(),
             KeyCode::Char(character) if key.kind == KeyEventKind::Press => {
                 match character.to_ascii_lowercase() {
@@ -264,150 +251,78 @@ impl App {
             let id = devices[index].instance_id.clone();
             if self.selected.as_ref() != Some(&id) {
                 self.selected = Some(id);
-                self.preview = None;
                 self.report(String::new(), false);
             }
         }
     }
 
-    fn move_preview(&mut self, offset: isize) {
-        let Some(device) = self.selected_device() else {
+    fn move_switch(&mut self, offset: isize) {
+        if self.selected_device().is_none() {
             return;
-        };
-        let choices: Vec<_> = DeviceChoice::ALL
-            .into_iter()
-            .filter(|choice| choice.available(device))
-            .collect();
-        let current = self.highlighted_choice(device);
-        let Some(index) = choices.iter().position(|choice| *choice == current) else {
-            return;
-        };
-        let next = index.saturating_add_signed(offset).min(choices.len() - 1);
+        }
+        let index = self.focused_switch as usize;
+        let next = index
+            .saturating_add_signed(offset)
+            .min(DeviceSwitch::ALL.len() - 1);
         if next != index {
-            self.preview = Some(choices[next]);
+            self.focused_switch = DeviceSwitch::ALL[next];
+            self.report(String::new(), false);
         }
     }
 
-    fn apply_preview(&mut self) -> io::Result<()> {
+    fn toggle_switch(&mut self) -> io::Result<()> {
+        let Some(device) = self.selected_device() else {
+            return Ok(());
+        };
         if self
-            .pending
-            .iter()
-            .any(|work| matches!(work, Pending::Manual))
+            .switch_unavailable_reason(device, self.focused_switch)
+            .is_some()
         {
             return Ok(());
         }
-        let Some(choice) = self.preview else {
-            return Ok(());
-        };
-        if !self
-            .selected_device()
-            .is_some_and(|device| choice.available(device))
-        {
-            self.preview = None;
-            return Ok(());
-        }
-        match choice {
-            DeviceChoice::Reconnect => self.toggle_reconnect(),
-            DeviceChoice::State(state) => {
-                self.preview = None;
-                match state {
-                    DeviceState::Unshared => self.unshare(),
-                    DeviceState::Shared => self.set_shared(),
-                    DeviceState::Attached => self.attach(),
-                }
+        let guid = device.share_guid();
+        let (action, notice) = match self.focused_switch {
+            DeviceSwitch::Share => match guid {
+                Some(guid) => (Action::Unshare(guid.into()), "正在取消共享…"),
+                None => (Action::Share, "正在共享…"),
+            },
+            DeviceSwitch::Attach if device.attached() => (Action::Detach, "正在断开…"),
+            DeviceSwitch::Attach if device.persisted_guid.is_some() => {
+                (Action::Attach(AttachMode::Shared), "正在接入 WSL 2…")
             }
-        }
-    }
-
-    fn attach(&mut self) -> io::Result<()> {
-        let Some(device) = self
-            .selected_device()
-            .filter(|device| device.bus().is_some() && !device.attached())
-        else {
-            return Ok(());
+            DeviceSwitch::Attach => (
+                Action::Attach(AttachMode::AllowShare),
+                "正在共享并接入 WSL 2…",
+            ),
+            DeviceSwitch::Reconnect => {
+                if let Some(guid) = guid {
+                    self.toggle_reconnect(guid.into());
+                    return Ok(());
+                }
+                (Action::ShareForReconnect, "正在共享设备以开启自动重连…")
+            }
         };
-        if let Err(error) = &self.snapshot.wsl_ready {
-            self.report(error.clone(), true);
-            self.next_refresh = Instant::now();
-            return Ok(());
-        }
-        let is_shared = device.persisted_guid.is_some();
-        let change = Change {
-            instance_id: device.instance_id.clone(),
-            action: Action::Attach(if is_shared {
-                AttachMode::Shared
-            } else {
-                AttachMode::AllowShare
-            }),
-        };
-        let notice = if is_shared {
-            "正在接入 WSL 2…"
+        let stop_reconnect = if matches!(&action, Action::Detach | Action::Unshare(_)) {
+            guid.map(str::to_owned)
         } else {
-            "正在共享并接入 WSL 2…"
-        };
-        self.submit(change, notice)
-    }
-
-    fn set_shared(&mut self) -> io::Result<()> {
-        let Some(device) = self.selected_device() else {
-            return Ok(());
-        };
-        if device.state() == DeviceState::Unshared {
-            let change = Change {
-                instance_id: device.instance_id.clone(),
-                action: Action::Share,
-            };
-            return self.submit(change, "正在共享…");
-        }
-
-        let reconnecting = self.pending.iter().any(|work| {
-            matches!(work, Pending::Reconnect(guid) if device.persisted_guid.as_ref() == Some(guid))
-        });
-        if !device.attached() && !reconnecting {
-            return Ok(());
-        }
-        let change = Change {
-            instance_id: device.instance_id.clone(),
-            action: Action::Detach,
-        };
-        if let Some(guid) = device.persisted_guid.clone() {
-            self.reconnect.remove(&guid);
-        }
-        self.submit(change, "正在断开…")
-    }
-
-    fn unshare(&mut self) -> io::Result<()> {
-        let Some(device) = self.selected_device() else {
-            return Ok(());
-        };
-        let Some(guid) = device.share_guid() else {
-            return Ok(());
+            None
         };
         let change = Change {
             instance_id: device.instance_id.clone(),
-            action: Action::Unshare(guid.to_owned()),
+            action,
         };
-        self.submit(change, "正在取消共享…")
+        self.send(Job::Change(change), Pending::Manual { stop_reconnect })?;
+        self.report(notice.into(), false);
+        Ok(())
     }
 
-    fn toggle_reconnect(&mut self) -> io::Result<()> {
-        let Some(device) = self.selected_device() else {
-            return Ok(());
-        };
-        let Some(guid) = device.share_guid().map(str::to_owned) else {
-            let change = Change {
-                instance_id: device.instance_id.clone(),
-                action: Action::ShareForReconnect,
-            };
-            return self.submit(change, "正在共享设备以开启自动重连…");
-        };
+    fn toggle_reconnect(&mut self, guid: String) {
         if self.reconnect.remove(&guid).is_some() {
             self.report("自动重连已关闭。".into(), false);
         } else {
             self.enable_reconnect(guid);
             self.report("已开启自动重连，本次运行有效。".into(), false);
         }
-        Ok(())
     }
 
     fn enable_reconnect(&mut self, guid: String) {
@@ -418,11 +333,6 @@ impl App {
                 failures: 0,
             },
         );
-    }
-
-    fn submit(&mut self, change: Change, notice: &str) -> io::Result<()> {
-        self.report(notice.into(), false);
-        self.send(Job::Change(change), Pending::Manual)
     }
 
     fn send(&mut self, job: Job, pending: Pending) -> io::Result<()> {
@@ -472,8 +382,52 @@ impl App {
             .is_some_and(|guid| self.reconnect.contains_key(guid))
     }
 
-    pub fn highlighted_choice(&self, device: &Device) -> DeviceChoice {
-        self.preview.unwrap_or(DeviceChoice::State(device.state()))
+    pub fn focused_switch(&self) -> DeviceSwitch {
+        self.focused_switch
+    }
+
+    pub fn switch_enabled(&self, device: &Device, switch: DeviceSwitch) -> bool {
+        match switch {
+            DeviceSwitch::Share => device.persisted_guid.is_some(),
+            DeviceSwitch::Attach => device.attached(),
+            DeviceSwitch::Reconnect => self.reconnect_enabled(device),
+        }
+    }
+
+    pub fn switch_unavailable_reason(&self, device: &Device, switch: DeviceSwitch) -> Option<&str> {
+        if self
+            .pending
+            .iter()
+            .any(|work| matches!(work, Pending::Manual { .. }))
+        {
+            return Some("等待当前 USB 操作完成。");
+        }
+        if matches!(switch, DeviceSwitch::Share | DeviceSwitch::Reconnect)
+            && device.persisted_guid.is_some()
+        {
+            return device
+                .share_guid()
+                .is_none()
+                .then_some("设备的共享记录无效。");
+        }
+        if switch == DeviceSwitch::Attach
+            && self.pending.iter().any(|work| {
+                matches!(work, Pending::Reconnect(guid) if device.persisted_guid.as_ref() == Some(guid))
+            })
+        {
+            return Some("设备正在自动接入 WSL 2…");
+        }
+        if device.bus().is_none() {
+            return Some(if device.bus_id.is_none() {
+                "设备已拔出。"
+            } else {
+                "设备没有可用的 BUSID。"
+            });
+        }
+        if switch == DeviceSwitch::Attach && !device.attached() {
+            return self.snapshot.wsl_ready.as_ref().err().map(String::as_str);
+        }
+        None
     }
 }
 
@@ -535,6 +489,11 @@ mod tests {
         app.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
     }
 
+    fn switch_values(app: &App) -> [bool; 3] {
+        let device = app.selected_device().unwrap();
+        DeviceSwitch::ALL.map(|switch| app.switch_enabled(device, switch))
+    }
+
     #[test]
     fn exit_keys_wait_for_pending_usb_changes() {
         let keys = [
@@ -544,7 +503,9 @@ mod tests {
         ];
         for key in keys {
             let (mut app, _requests, updates) = app_with_test_worker();
-            app.pending.push_back(Pending::Manual);
+            app.pending.push_back(Pending::Manual {
+                stop_reconnect: None,
+            });
 
             app.key(key).unwrap();
             assert!(!app.tick().unwrap());
@@ -563,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_applies_the_target_without_submitting_intermediate_states() {
+    fn opening_attach_reflects_sharing_even_if_attach_fails() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -573,17 +534,8 @@ mod tests {
             None,
         );
 
-        press(&mut app, KeyCode::Char('a'));
-        press(&mut app, KeyCode::Enter);
-        assert!(requests.try_recv().is_err());
-
         press(&mut app, KeyCode::Right);
-        assert_eq!(app.preview, Some(DeviceChoice::State(DeviceState::Shared)));
-        press(&mut app, KeyCode::Right);
-        assert_eq!(
-            app.preview,
-            Some(DeviceChoice::State(DeviceState::Attached))
-        );
+        assert_eq!(app.focused_switch(), DeviceSwitch::Attach);
         assert!(requests.try_recv().is_err());
         press(&mut app, KeyCode::Enter);
 
@@ -595,11 +547,38 @@ mod tests {
                 ..
             }) if instance_id == CHOSEN
         ));
-        assert_eq!(app.preview, None);
+        assert_eq!(switch_values(&app), [false, false, false]);
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), false)],
+            true,
+            Some(Err("设备已共享。接入失败。".into())),
+        );
+        assert_eq!(app.focused_switch(), DeviceSwitch::Attach);
+        assert_eq!(switch_values(&app), [true, false, false]);
+
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Job::Change(Change {
+                action: Action::Attach(AttachMode::Shared),
+                ..
+            })
+        ));
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), true)],
+            true,
+            Some(Ok(ChangeOutcome::Notice("已接入。".into()))),
+        );
+        assert_eq!(switch_values(&app), [true, true, false]);
+        assert_eq!(app.focused_switch(), DeviceSwitch::Attach);
     }
 
     #[test]
-    fn share_target_submits_a_bind_while_wsl_is_stopped() {
+    fn share_switch_submits_a_bind_while_wsl_is_stopped() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -609,7 +588,6 @@ mod tests {
             None,
         );
 
-        press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
 
         assert!(matches!(
@@ -631,10 +609,10 @@ mod tests {
             false,
             None,
         );
-        for _ in 0..3 {
+        for _ in 0..2 {
             press(&mut app, KeyCode::Right);
         }
-        assert_eq!(app.preview, Some(DeviceChoice::Reconnect));
+        assert_eq!(app.focused_switch(), DeviceSwitch::Reconnect);
         assert!(requests.try_recv().is_err());
         press(&mut app, KeyCode::Enter);
         assert!(matches!(
@@ -671,6 +649,10 @@ mod tests {
             None,
         );
         assert_eq!(app.selected.as_deref(), Some(OTHER));
+        assert_eq!(switch_values(&app), [true, false, false]);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.focused_switch(), DeviceSwitch::Reconnect);
+        assert_eq!(switch_values(&app), [true, false, true]);
         assert!(matches!(
             requests.try_recv().unwrap(),
             Job::Change(Change { instance_id, action: Action::Attach(AttachMode::Reconnect(guid)) })
@@ -688,7 +670,7 @@ mod tests {
             true,
             None,
         );
-        for _ in 0..3 {
+        for _ in 0..2 {
             press(&mut app, KeyCode::Right);
         }
         press(&mut app, KeyCode::Enter);
@@ -709,7 +691,8 @@ mod tests {
         );
         assert!(app.reconnect.is_empty());
         assert!(app.error);
-        assert_eq!(app.preview, Some(DeviceChoice::Reconnect));
+        assert_eq!(app.focused_switch(), DeviceSwitch::Reconnect);
+        assert_eq!(switch_values(&app), [false, false, false]);
         assert!(requests.try_recv().is_err());
     }
 
@@ -724,6 +707,7 @@ mod tests {
             None,
         );
         press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
 
         for enabled in [true, false] {
             press(&mut app, KeyCode::Enter);
@@ -734,15 +718,14 @@ mod tests {
                 true,
                 None,
             );
-            let device = app.selected_device().unwrap();
-            assert_eq!(app.reconnect_enabled(device), enabled);
-            assert_eq!(app.highlighted_choice(device), DeviceChoice::Reconnect);
+            assert_eq!(switch_values(&app), [true, true, enabled]);
+            assert_eq!(app.focused_switch(), DeviceSwitch::Reconnect);
         }
         assert!(requests.try_recv().is_err());
     }
 
     #[test]
-    fn switching_devices_discards_the_unapplied_target() {
+    fn changing_devices_keeps_the_switch_column_and_scopes_the_next_action() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -755,12 +738,10 @@ mod tests {
             None,
         );
 
-        press(&mut app, KeyCode::Left);
-        assert_eq!(
-            app.preview,
-            Some(DeviceChoice::State(DeviceState::Unshared))
-        );
+        press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Down);
+        assert_eq!(app.focused_switch(), DeviceSwitch::Attach);
+        assert_eq!(app.selected.as_deref(), Some(OTHER));
         press(&mut app, KeyCode::Enter);
         assert!(requests.try_recv().is_err());
 
@@ -778,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_discards_a_target_that_became_unavailable() {
+    fn refresh_keeps_focus_and_blocks_an_unavailable_switch() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -788,10 +769,19 @@ mod tests {
             None,
         );
         press(&mut app, KeyCode::Right);
-        assert_eq!(
-            app.preview,
-            Some(DeviceChoice::State(DeviceState::Attached))
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), false)],
+            false,
+            None,
         );
+        assert_eq!(
+            app.switch_unavailable_reason(app.selected_device().unwrap(), DeviceSwitch::Attach),
+            Some("请先打开一个 WSL 2 终端。")
+        );
+        press(&mut app, KeyCode::Enter);
+        assert!(requests.try_recv().is_err());
 
         update(
             &mut app,
@@ -800,13 +790,22 @@ mod tests {
             true,
             None,
         );
-        assert_eq!(app.preview, None);
+        assert_eq!(app.focused_switch(), DeviceSwitch::Attach);
+        assert_eq!(switch_values(&app), [true, false, false]);
+        assert_eq!(
+            app.switch_unavailable_reason(app.selected_device().unwrap(), DeviceSwitch::Attach),
+            Some("设备已拔出。")
+        );
         press(&mut app, KeyCode::Enter);
+        assert!(requests.try_recv().is_err());
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(switch_values(&app), [true, false, true]);
         assert!(requests.try_recv().is_err());
     }
 
     #[test]
-    fn unshared_target_submits_one_guid_scoped_change_for_an_attached_device() {
+    fn closing_share_disconnects_and_clears_reconnect_after_authorization() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -816,9 +815,9 @@ mod tests {
             None,
         );
         press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
 
-        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Enter);
@@ -838,7 +837,20 @@ mod tests {
             true,
             Some(Err("已取消管理员授权。".into())),
         );
-        assert!(app.reconnect_enabled(app.selected_device().unwrap()));
+        assert_eq!(switch_values(&app), [true, true, true]);
+
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(requests.try_recv().unwrap(), Job::Change(_)));
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, None, Some("1-1"), false)],
+            true,
+            Some(Ok(ChangeOutcome::Notice("已取消共享。".into()))),
+        );
+        assert_eq!(app.focused_switch(), DeviceSwitch::Share);
+        assert_eq!(switch_values(&app), [false, false, false]);
+        assert!(app.reconnect.is_empty());
     }
 
     #[test]
@@ -851,6 +863,7 @@ mod tests {
             true,
             None,
         );
+        press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
 
@@ -894,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn detach_turns_off_reconnect_even_if_attach_is_in_progress() {
+    fn closing_attach_after_auto_attach_also_turns_off_reconnect() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -910,7 +923,17 @@ mod tests {
         assert!(matches!(requests.try_recv().unwrap(), Job::Change(_)));
 
         press(&mut app, KeyCode::Left);
-        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focused_switch(), DeviceSwitch::Attach);
+        assert!(requests.try_recv().is_err());
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), true)],
+            true,
+            Some(Ok(ChangeOutcome::Notice("attached".into()))),
+        );
+
         press(&mut app, KeyCode::Enter);
         assert!(matches!(
             requests.try_recv().unwrap(),
@@ -924,8 +947,12 @@ mod tests {
             &updates,
             vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), true)],
             true,
-            Some(Ok(ChangeOutcome::Notice("attached".into()))),
+            Some(Err("断开失败。".into())),
         );
+        assert_eq!(switch_values(&app), [true, true, true]);
+
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(requests.try_recv().unwrap(), Job::Change(_)));
         update(
             &mut app,
             &updates,
@@ -933,7 +960,8 @@ mod tests {
             true,
             Some(Ok(ChangeOutcome::Notice("detached".into()))),
         );
-        assert!(!app.reconnect_enabled(app.selected_device().unwrap()));
+        assert_eq!(switch_values(&app), [true, false, false]);
+        assert_eq!(app.focused_switch(), DeviceSwitch::Attach);
         assert!(requests.try_recv().is_err());
     }
 }
