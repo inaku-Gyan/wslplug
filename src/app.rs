@@ -183,6 +183,7 @@ impl App {
         match key.code {
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
+            KeyCode::Esc if key.kind == KeyEventKind::Press => self.quit(),
             KeyCode::Char(character) if key.kind == KeyEventKind::Press => {
                 match character.to_ascii_lowercase() {
                     'a' if !self.changing() => self.attach()?,
@@ -443,6 +444,33 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         app.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+    }
+
+    #[test]
+    fn exit_keys_wait_for_pending_usb_changes() {
+        let keys = [
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ];
+        for key in keys {
+            let (mut app, _requests, updates) = app_with_test_worker();
+            app.pending.push_back(Pending::Manual);
+
+            app.key(key).unwrap();
+            assert!(!app.tick().unwrap());
+
+            updates
+                .send(Reply {
+                    snapshot: Snapshot {
+                        usb: Ok(Vec::new()),
+                        wsl_ready: Ok(()),
+                    },
+                    outcome: Some(Ok("已接入。".into())),
+                })
+                .unwrap();
+            assert!(app.tick().unwrap());
+        }
     }
 
     #[test]

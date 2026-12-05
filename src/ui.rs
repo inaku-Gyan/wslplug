@@ -11,6 +11,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::App;
 use crate::device::{Device, is_guid};
 
+const QUIT_HINT: &str = "Q / Esc / Ctrl+C 退出";
+
 #[derive(Default, PartialEq, Eq)]
 struct Line {
     parts: Vec<(String, Color)>,
@@ -106,9 +108,13 @@ fn draw(output: &mut impl Write, screen: &[Line], width: usize, resized: bool) -
 fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
     let mut screen = vec![Line::new(" wslplug", Color::Cyan)];
     if width < 28 || height < 10 {
-        if height > 1 {
-            screen.push(Line::new(" 请放大终端　Q 退出", Color::Yellow));
-        }
+        screen[0].add("　请放大终端", Color::Yellow);
+        screen.extend(
+            wrap(&format!(" {QUIT_HINT}"), width)
+                .into_iter()
+                .take(height.saturating_sub(1))
+                .map(|part| Line::new(part, Color::Yellow)),
+        );
         return screen;
     }
 
@@ -308,7 +314,7 @@ fn footer(app: &App, device: Option<&Device>, width: usize) -> Vec<Line> {
         ("U 取消共享", idle && shared && !attached),
         ("T 重连", idle && shared),
         ("R 刷新", true),
-        ("Q 退出", true),
+        (QUIT_HINT, true),
     ];
     let mut rows = vec![Line::default()];
     let mut used = 0;
