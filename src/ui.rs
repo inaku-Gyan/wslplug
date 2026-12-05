@@ -8,7 +8,7 @@ use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlt
 use crossterm::{execute, queue};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Dialog};
+use crate::app::{App, DistributionPicker};
 use crate::device::{Device, is_guid};
 
 #[derive(Default, PartialEq, Eq)]
@@ -112,8 +112,8 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
         return screen;
     }
 
-    if let Some(dialog) = &app.dialog {
-        show_dialog(app, dialog, &mut screen, width, height);
+    if let Some(picker) = &app.distribution_picker {
+        show_distribution_picker(app, picker, &mut screen, height);
         return screen;
     }
 
@@ -350,53 +350,36 @@ fn footer(app: &App, device: Option<&Device>, width: usize) -> Vec<Line> {
     rows
 }
 
-fn show_dialog(app: &App, dialog: &Dialog, screen: &mut Vec<Line>, width: usize, height: usize) {
+fn show_distribution_picker(
+    app: &App,
+    picker: &DistributionPicker,
+    screen: &mut Vec<Line>,
+    height: usize,
+) {
     screen.push(Line::default());
-    match dialog {
-        Dialog::Confirm { title, body, .. } => {
-            screen.extend(
-                wrap(title, width)
-                    .into_iter()
-                    .take(2)
-                    .map(|part| Line::new(part, Color::Yellow)),
-            );
-            screen.push(Line::default());
-            let available = height.saturating_sub(screen.len() + 2);
-            screen.extend(
-                wrap(body, width)
-                    .into_iter()
-                    .take(available)
-                    .map(|part| Line::new(part, Color::Reset)),
-            );
-            screen.push(Line::default());
-            screen.push(Line::new(" Y 继续到 UAC    Esc 返回", Color::Cyan));
-        }
-        Dialog::Distribution { choices, cursor } => {
-            screen.push(Line::new(" WSL 2 执行环境", Color::Cyan));
-            let visible = height.saturating_sub(6).max(1);
-            let start = cursor.saturating_sub(visible - 1);
-            for (index, choice) in choices.iter().enumerate().skip(start).take(visible) {
-                let label = if let Some(name) = choice {
-                    let running = app.snapshot.wsl.as_ref().is_ok_and(|list| {
-                        list.iter()
-                            .any(|distro| distro.name == *name && distro.running)
-                    });
-                    format!("{name} · {}", if running { "运行中" } else { "已停止" })
-                } else {
-                    "自动 · 优先使用运行中的默认发行版".into()
-                };
-                let selected = index == *cursor;
-                let mut row = Line::new(
-                    format!(" {} {label}", if selected { "▸" } else { " " }),
-                    Color::Reset,
-                );
-                row.selected = selected;
-                screen.push(row);
-            }
-            screen.push(Line::default());
-            screen.push(Line::new(" ↑↓ 选择    Enter 确定    Esc 返回", Color::Cyan));
-        }
+    screen.push(Line::new(" WSL 2 执行环境", Color::Cyan));
+    let visible = height.saturating_sub(6).max(1);
+    let start = picker.cursor.saturating_sub(visible - 1);
+    for (index, choice) in picker.choices.iter().enumerate().skip(start).take(visible) {
+        let label = if let Some(name) = choice {
+            let running = app.snapshot.wsl.as_ref().is_ok_and(|list| {
+                list.iter()
+                    .any(|distro| distro.name == *name && distro.running)
+            });
+            format!("{name} · {}", if running { "运行中" } else { "已停止" })
+        } else {
+            "自动 · 优先使用运行中的默认发行版".into()
+        };
+        let selected = index == picker.cursor;
+        let mut row = Line::new(
+            format!(" {} {label}", if selected { "▸" } else { " " }),
+            Color::Reset,
+        );
+        row.selected = selected;
+        screen.push(row);
     }
+    screen.push(Line::default());
+    screen.push(Line::new(" ↑↓ 浏览    Enter 选定    Esc 返回", Color::Cyan));
 }
 
 fn fit(text: &str, width: usize) -> String {

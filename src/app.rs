@@ -10,16 +10,9 @@ use crate::device::{Device, is_guid};
 
 const REFRESH_PERIOD: Duration = Duration::from_secs(2);
 
-pub enum Dialog {
-    Confirm {
-        title: String,
-        body: String,
-        change: Change,
-    },
-    Distribution {
-        choices: Vec<Option<String>>,
-        cursor: usize,
-    },
+pub struct DistributionPicker {
+    pub choices: Vec<Option<String>>,
+    pub cursor: usize,
 }
 
 enum Pending {
@@ -37,7 +30,7 @@ pub struct App {
     pub snapshot: Snapshot,
     pub selected: Option<String>,
     pub distribution: Option<String>,
-    pub dialog: Option<Dialog>,
+    pub distribution_picker: Option<DistributionPicker>,
     pub notice: String,
     pub error: bool,
     reconnect: HashMap<String, Retry>,
@@ -63,7 +56,7 @@ impl App {
             },
             selected: None,
             distribution: None,
-            dialog: None,
+            distribution_picker: None,
             notice: String::new(),
             error: false,
             reconnect: HashMap::new(),
@@ -94,7 +87,7 @@ impl App {
             if now >= self.next_refresh {
                 self.send(Job::Refresh, Pending::Refresh)?;
                 self.next_refresh = now + REFRESH_PERIOD;
-            } else if self.dialog.is_none() {
+            } else if self.distribution_picker.is_none() {
                 self.try_reconnect(now)?;
             }
         }
@@ -203,8 +196,23 @@ impl App {
         {
             return Ok(());
         }
-        if self.dialog.is_some() {
-            return self.dialog_key(key);
+        if let Some(picker) = &mut self.distribution_picker {
+            match key.code {
+                KeyCode::Esc => self.distribution_picker = None,
+                KeyCode::Up => picker.cursor = picker.cursor.saturating_sub(1),
+                KeyCode::Down => picker.cursor = (picker.cursor + 1).min(picker.choices.len() - 1),
+                KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                    self.distribution = picker.choices[picker.cursor].clone();
+                    self.distribution_picker = None;
+                    for retry in self.reconnect.values_mut() {
+                        retry.next_attempt = Instant::now();
+                        retry.failures = 0;
+                    }
+                    self.report("已选择接入的执行环境。".into(), false);
+                }
+                _ => {}
+            }
+            return Ok(());
         }
 
         match key.code {
@@ -214,7 +222,7 @@ impl App {
                 match character.to_ascii_lowercase() {
                     'a' if !self.changing() => self.attach()?,
                     'd' if self.can_detach() => self.detach()?,
-                    'u' if !self.changing() => self.unshare(),
+                    'u' if !self.changing() => self.unshare()?,
                     't' if !self.changing() => self.toggle_reconnect(),
                     'w' if !self.changing() => self.pick_distribution(),
                     'r' => self.next_refresh = Instant::now(),
@@ -274,19 +282,12 @@ impl App {
                 AttachMode::AllowShare
             }),
         };
-        if is_shared {
-            self.submit(change, "正在接入 WSL 2…")?;
+        let notice = if is_shared {
+            "正在接入 WSL 2…"
         } else {
-            self.dialog = Some(Dialog::Confirm {
-                title: format!("共享并接入 {}？", device.description),
-                body: format!(
-                    "BUSID {}。共享可跨重启保留，需要 Windows UAC 授权。接入期间由 WSL 使用该设备。",
-                    device.bus().unwrap()
-                ),
-                change,
-            });
-        }
-        Ok(())
+            "正在共享并接入 WSL 2…"
+        };
+        self.submit(change, notice)
     }
 
     fn detach(&mut self) -> io::Result<()> {
@@ -317,26 +318,23 @@ impl App {
         Ok(())
     }
 
-    fn unshare(&mut self) {
+    fn unshare(&mut self) -> io::Result<()> {
         let Some(device) = self.selected_device().filter(|device| !device.attached()) else {
-            return;
+            return Ok(());
         };
         let Some(guid) = device
             .persisted_guid
             .as_ref()
             .filter(|value| is_guid(value))
         else {
-            return;
+            return Ok(());
         };
-        self.dialog = Some(Dialog::Confirm {
-            title: format!("取消共享 {}？", device.description),
-            body: "此操作需要 Windows UAC 授权。下次接入时需要再次共享。".into(),
-            change: Change {
-                instance_id: device.instance_id.clone(),
-                distribution: None,
-                action: Action::Unshare(guid.clone()),
-            },
-        });
+        let change = Change {
+            instance_id: device.instance_id.clone(),
+            distribution: None,
+            action: Action::Unshare(guid.clone()),
+        };
+        self.submit(change, "正在取消共享…")
     }
 
     fn toggle_reconnect(&mut self) {
@@ -374,38 +372,7 @@ impl App {
             .iter()
             .position(|choice| choice == &self.distribution)
             .unwrap_or(0);
-        self.dialog = Some(Dialog::Distribution { choices, cursor });
-    }
-
-    fn dialog_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        if key.code == KeyCode::Esc {
-            self.dialog = None;
-            return Ok(());
-        }
-        if matches!(key.code, KeyCode::Char('y' | 'Y'))
-            && key.kind == KeyEventKind::Press
-            && matches!(self.dialog, Some(Dialog::Confirm { .. }))
-        {
-            if let Some(Dialog::Confirm { change, .. }) = self.dialog.take() {
-                self.submit(change, "正在请求管理员授权…")?;
-            }
-        } else if let Some(Dialog::Distribution { choices, cursor }) = &mut self.dialog {
-            match key.code {
-                KeyCode::Up => *cursor = cursor.saturating_sub(1),
-                KeyCode::Down => *cursor = (*cursor + 1).min(choices.len() - 1),
-                KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                    self.distribution = choices[*cursor].clone();
-                    self.dialog = None;
-                    for retry in self.reconnect.values_mut() {
-                        retry.next_attempt = Instant::now();
-                        retry.failures = 0;
-                    }
-                    self.report("已选择接入的执行环境。".into(), false);
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        self.distribution_picker = Some(DistributionPicker { choices, cursor });
     }
 
     fn submit(&mut self, change: Change, notice: &str) -> io::Result<()> {
@@ -496,12 +463,12 @@ mod tests {
         (app, requests, updates)
     }
 
-    fn serial(instance: &str, guid: &str, bus: Option<&str>, attached: bool) -> Device {
+    fn serial(instance: &str, guid: Option<&str>, bus: Option<&str>, attached: bool) -> Device {
         Device {
             instance_id: instance.into(),
             description: "USB-SERIAL CH340".into(),
             bus_id: bus.map(str::to_owned),
-            persisted_guid: Some(guid.into()),
+            persisted_guid: guid.map(str::to_owned),
             client_ip_address: attached.then(|| "172.23.0.2".into()),
             is_forced: false,
         }
@@ -544,12 +511,58 @@ mod tests {
     }
 
     #[test]
+    fn first_attach_submits_on_a_single_press() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, None, Some("1-1"), false)],
+            true,
+            None,
+        );
+
+        press(&mut app, KeyCode::Char('a'));
+
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Job::Change(Change {
+                instance_id,
+                action: Action::Attach(AttachMode::AllowShare),
+                ..
+            }) if instance_id == CHOSEN
+        ));
+    }
+
+    #[test]
+    fn offline_unshare_submits_on_a_single_press() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), None, false)],
+            true,
+            None,
+        );
+
+        press(&mut app, KeyCode::Char('u'));
+
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Job::Change(Change {
+                instance_id,
+                action: Action::Unshare(guid),
+                ..
+            }) if instance_id == CHOSEN && guid == CHOSEN_SHARE
+        ));
+    }
+
+    #[test]
     fn reconnect_waits_for_preferred_distro_and_follows_the_share_across_ports() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
             &updates,
-            vec![serial(CHOSEN, CHOSEN_SHARE, Some("1-1"), true)],
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), true)],
             true,
             None,
         );
@@ -561,7 +574,7 @@ mod tests {
         update(
             &mut app,
             &updates,
-            vec![serial(CHOSEN, CHOSEN_SHARE, None, false)],
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), None, false)],
             false,
             None,
         );
@@ -570,8 +583,8 @@ mod tests {
             &mut app,
             &updates,
             vec![
-                serial(OTHER, OTHER_SHARE, Some("1-1"), false),
-                serial(CHOSEN, CHOSEN_SHARE, Some("3-4"), false),
+                serial(OTHER, Some(OTHER_SHARE), Some("1-1"), false),
+                serial(CHOSEN, Some(CHOSEN_SHARE), Some("3-4"), false),
             ],
             false,
             None,
@@ -582,8 +595,8 @@ mod tests {
             &mut app,
             &updates,
             vec![
-                serial(OTHER, OTHER_SHARE, Some("1-1"), false),
-                serial(CHOSEN, CHOSEN_SHARE, Some("3-4"), false),
+                serial(OTHER, Some(OTHER_SHARE), Some("1-1"), false),
+                serial(CHOSEN, Some(CHOSEN_SHARE), Some("3-4"), false),
             ],
             true,
             None,
@@ -604,7 +617,7 @@ mod tests {
         update(
             &mut app,
             &updates,
-            vec![serial(CHOSEN, CHOSEN_SHARE, Some("1-1"), false)],
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), false)],
             true,
             None,
         );
@@ -623,14 +636,14 @@ mod tests {
         update(
             &mut app,
             &updates,
-            vec![serial(CHOSEN, CHOSEN_SHARE, Some("1-1"), true)],
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), true)],
             true,
             Some(Ok("attached".into())),
         );
         update(
             &mut app,
             &updates,
-            vec![serial(CHOSEN, CHOSEN_SHARE, Some("1-1"), false)],
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), false)],
             true,
             Some(Ok("detached".into())),
         );
