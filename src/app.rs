@@ -52,7 +52,11 @@ pub struct App {
 impl App {
     pub fn new() -> io::Result<Self> {
         let (jobs, replies) = backend::start()?;
-        Ok(Self {
+        Ok(Self::with_worker(jobs, replies))
+    }
+
+    fn with_worker(jobs: Sender<Job>, replies: Receiver<Reply>) -> Self {
+        Self {
             snapshot: Snapshot {
                 usb: Err("正在读取 USB 设备…".into()),
                 wsl: Err("正在查询 WSL 2…".into()),
@@ -69,7 +73,7 @@ impl App {
             next_refresh: Instant::now(),
             jobs,
             replies,
-        })
+        }
     }
 
     pub fn tick(&mut self) -> io::Result<bool> {
@@ -471,5 +475,166 @@ impl App {
             self.snapshot.wsl.as_deref().map_err(Clone::clone)?,
             self.distribution.as_deref(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    const CHOSEN: &str = r"USB\VID_1A86&PID_7523\CHOSEN";
+    const OTHER: &str = r"USB\VID_1A86&PID_7523\OTHER";
+    const CHOSEN_SHARE: &str = "88c579e5-4888-4ba9-946a-f688dc57f34e";
+    const OTHER_SHARE: &str = "4e913502-7bf5-4034-9927-2ae86f91aefd";
+
+    fn app_with_test_worker() -> (App, Receiver<Job>, Sender<Reply>) {
+        let (jobs, requests) = mpsc::channel();
+        let (updates, replies) = mpsc::channel();
+        let mut app = App::with_worker(jobs, replies);
+        app.next_refresh = Instant::now() + Duration::from_secs(60);
+        (app, requests, updates)
+    }
+
+    fn serial(instance: &str, guid: &str, bus: Option<&str>, attached: bool) -> Device {
+        Device {
+            instance_id: instance.into(),
+            description: "USB-SERIAL CH340".into(),
+            bus_id: bus.map(str::to_owned),
+            persisted_guid: Some(guid.into()),
+            client_ip_address: attached.then(|| "172.23.0.2".into()),
+            is_forced: false,
+        }
+    }
+
+    fn update(
+        app: &mut App,
+        updates: &Sender<Reply>,
+        devices: Vec<Device>,
+        ubuntu_ready: bool,
+        outcome: Option<Result<String, String>>,
+    ) {
+        assert!(
+            updates
+                .send(Reply {
+                    snapshot: Snapshot {
+                        usb: Ok(devices),
+                        wsl: Ok(vec![
+                            Distro {
+                                name: "Ubuntu".into(),
+                                running: ubuntu_ready,
+                                default: true
+                            },
+                            Distro {
+                                name: "Debian".into(),
+                                running: true,
+                                default: false
+                            },
+                        ]),
+                    },
+                    outcome,
+                })
+                .is_ok()
+        );
+        assert!(!app.tick().unwrap());
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+    }
+
+    #[test]
+    fn reconnect_waits_for_preferred_distro_and_follows_the_share_across_ports() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, CHOSEN_SHARE, Some("1-1"), true)],
+            true,
+            None,
+        );
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('t'));
+
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, CHOSEN_SHARE, None, false)],
+            false,
+            None,
+        );
+        assert!(requests.try_recv().is_err());
+        update(
+            &mut app,
+            &updates,
+            vec![
+                serial(OTHER, OTHER_SHARE, Some("1-1"), false),
+                serial(CHOSEN, CHOSEN_SHARE, Some("3-4"), false),
+            ],
+            false,
+            None,
+        );
+        assert!(requests.try_recv().is_err());
+
+        update(
+            &mut app,
+            &updates,
+            vec![
+                serial(OTHER, OTHER_SHARE, Some("1-1"), false),
+                serial(CHOSEN, CHOSEN_SHARE, Some("3-4"), false),
+            ],
+            true,
+            None,
+        );
+        let Job::Change(change) = requests.try_recv().unwrap() else {
+            panic!("expected a reconnect")
+        };
+        assert_eq!(change.instance_id, CHOSEN);
+        assert_eq!(change.distribution.as_deref(), Some("Ubuntu"));
+        assert!(
+            matches!(change.action, Action::Attach(AttachMode::Reconnect(guid)) if guid == CHOSEN_SHARE)
+        );
+    }
+
+    #[test]
+    fn detach_turns_off_reconnect_even_if_attach_is_in_progress() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, CHOSEN_SHARE, Some("1-1"), false)],
+            true,
+            None,
+        );
+        press(&mut app, KeyCode::Char('t'));
+        app.tick().unwrap();
+        assert!(matches!(requests.try_recv().unwrap(), Job::Change(_)));
+
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Job::Change(Change {
+                action: Action::Detach,
+                ..
+            })
+        ));
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, CHOSEN_SHARE, Some("1-1"), true)],
+            true,
+            Some(Ok("attached".into())),
+        );
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, CHOSEN_SHARE, Some("1-1"), false)],
+            true,
+            Some(Ok("detached".into())),
+        );
+        assert!(!app.reconnect_enabled(app.selected_device().unwrap()));
+        assert!(requests.try_recv().is_err());
     }
 }
