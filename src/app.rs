@@ -6,17 +6,31 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::backend::{self, Action, AttachMode, Change, Job, Reply, Snapshot};
-use crate::device::{Device, is_guid};
+use crate::device::{Device, DeviceState};
 
 const REFRESH_PERIOD: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeviceAction {
-    Attach,
-    Detach,
-    EnableReconnect,
-    DisableReconnect,
-    Unshare,
+pub enum DeviceChoice {
+    State(DeviceState),
+    Reconnect,
+}
+
+impl DeviceChoice {
+    pub const ALL: [Self; 4] = [
+        Self::State(DeviceState::Unshared),
+        Self::State(DeviceState::Shared),
+        Self::State(DeviceState::Attached),
+        Self::Reconnect,
+    ];
+
+    pub fn available(self, device: &Device) -> bool {
+        match self {
+            Self::State(state) if state == device.state() => true,
+            Self::State(DeviceState::Unshared) | Self::Reconnect => device.share_guid().is_some(),
+            Self::State(DeviceState::Shared | DeviceState::Attached) => device.bus().is_some(),
+        }
+    }
 }
 
 enum Pending {
@@ -33,9 +47,9 @@ struct Retry {
 pub struct App {
     pub snapshot: Snapshot,
     pub selected: Option<String>,
-    pub selected_action: Option<DeviceAction>,
     pub notice: String,
     pub error: bool,
+    preview: Option<DeviceChoice>,
     reconnect: HashMap<String, Retry>,
     initial_selection: bool,
     quitting: bool,
@@ -58,9 +72,9 @@ impl App {
                 wsl_ready: Err("正在查询 WSL 2…".into()),
             },
             selected: None,
-            selected_action: None,
             notice: String::new(),
             error: false,
+            preview: None,
             reconnect: HashMap::new(),
             initial_selection: false,
             quitting: false,
@@ -92,12 +106,6 @@ impl App {
             } else {
                 self.try_reconnect(now)?;
             }
-        }
-        if self
-            .selected_action
-            .is_some_and(|action| !self.device_actions().contains(&action))
-        {
-            self.selected_action = None;
         }
         Ok(false)
     }
@@ -154,6 +162,10 @@ impl App {
             }
         }
         self.snapshot = reply.snapshot;
+        self.preview = self.preview.filter(|choice| {
+            self.selected_device()
+                .is_some_and(|device| choice.available(device))
+        });
     }
 
     fn try_reconnect(&mut self, now: Instant) -> io::Result<()> {
@@ -200,9 +212,9 @@ impl App {
         match key.code {
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
-            KeyCode::Left => self.move_action_selection(-1),
-            KeyCode::Right => self.move_action_selection(1),
-            KeyCode::Enter if key.kind == KeyEventKind::Press => self.execute_selected_action()?,
+            KeyCode::Left => self.move_preview(-1),
+            KeyCode::Right => self.move_preview(1),
+            KeyCode::Enter if key.kind == KeyEventKind::Press => self.apply_preview()?,
             KeyCode::Esc if key.kind == KeyEventKind::Press => self.quit(),
             KeyCode::Char(character) if key.kind == KeyEventKind::Press => {
                 match character.to_ascii_lowercase() {
@@ -236,40 +248,55 @@ impl App {
             let id = devices[index].instance_id.clone();
             if self.selected.as_ref() != Some(&id) {
                 self.selected = Some(id);
-                self.selected_action = None;
+                self.preview = None;
                 self.report(String::new(), false);
             }
         }
     }
 
-    fn move_action_selection(&mut self, offset: isize) {
-        let actions = self.device_actions();
-        let current = self
-            .selected_action
-            .and_then(|selected| actions.iter().position(|action| *action == selected));
-        self.selected_action = match current {
-            Some(index) => actions.get(index.saturating_add_signed(offset).min(actions.len() - 1)),
-            None if offset < 0 => actions.last(),
-            None => actions.first(),
+    fn move_preview(&mut self, offset: isize) {
+        let Some(device) = self.selected_device() else {
+            return;
+        };
+        let choices: Vec<_> = DeviceChoice::ALL
+            .into_iter()
+            .filter(|choice| choice.available(device))
+            .collect();
+        let current = self.highlighted_choice(device);
+        let Some(index) = choices.iter().position(|choice| *choice == current) else {
+            return;
+        };
+        let next = index.saturating_add_signed(offset).min(choices.len() - 1);
+        if next != index {
+            self.preview = Some(choices[next]);
         }
-        .copied();
     }
 
-    fn execute_selected_action(&mut self) -> io::Result<()> {
-        let Some(action) = self.selected_action.take() else {
-            return Ok(());
-        };
-        if !self.device_actions().contains(&action) {
+    fn apply_preview(&mut self) -> io::Result<()> {
+        if self
+            .pending
+            .iter()
+            .any(|work| matches!(work, Pending::Manual))
+        {
             return Ok(());
         }
-        match action {
-            DeviceAction::Attach => self.attach(),
-            DeviceAction::Detach => self.detach(),
-            DeviceAction::EnableReconnect | DeviceAction::DisableReconnect => {
+        let Some(choice) = self.preview.take() else {
+            return Ok(());
+        };
+        if !self
+            .selected_device()
+            .is_some_and(|device| choice.available(device))
+        {
+            return Ok(());
+        }
+        match choice {
+            DeviceChoice::State(DeviceState::Unshared) => self.unshare(),
+            DeviceChoice::State(DeviceState::Shared) => self.set_shared(),
+            DeviceChoice::State(DeviceState::Attached) => self.attach(),
+            DeviceChoice::Reconnect => {
                 self.toggle_reconnect();
                 Ok(())
             }
-            DeviceAction::Unshare => self.unshare(),
         }
     }
 
@@ -302,10 +329,24 @@ impl App {
         self.submit(change, notice)
     }
 
-    fn detach(&mut self) -> io::Result<()> {
+    fn set_shared(&mut self) -> io::Result<()> {
         let Some(device) = self.selected_device() else {
             return Ok(());
         };
+        if device.state() == DeviceState::Unshared {
+            let change = Change {
+                instance_id: device.instance_id.clone(),
+                action: Action::Share,
+            };
+            return self.submit(change, "正在共享…");
+        }
+
+        let reconnecting = self.pending.iter().any(|work| {
+            matches!(work, Pending::Reconnect(guid) if device.persisted_guid.as_ref() == Some(guid))
+        });
+        if !device.attached() && !reconnecting {
+            return Ok(());
+        }
         let change = Change {
             instance_id: device.instance_id.clone(),
             action: Action::Detach,
@@ -317,32 +358,24 @@ impl App {
     }
 
     fn unshare(&mut self) -> io::Result<()> {
-        let Some(device) = self.selected_device().filter(|device| !device.attached()) else {
+        let Some(device) = self.selected_device() else {
             return Ok(());
         };
-        let Some(guid) = device
-            .persisted_guid
-            .as_ref()
-            .filter(|value| is_guid(value))
-        else {
+        let Some(guid) = device.share_guid() else {
             return Ok(());
         };
         let change = Change {
             instance_id: device.instance_id.clone(),
-            action: Action::Unshare(guid.clone()),
+            action: Action::Unshare(guid.to_owned()),
         };
         self.submit(change, "正在取消共享…")
     }
 
     fn toggle_reconnect(&mut self) {
-        let Some(device) = self.selected_device() else {
-            return;
-        };
-        let Some(guid) = device
-            .persisted_guid
-            .as_ref()
-            .filter(|value| is_guid(value))
-            .cloned()
+        let Some(guid) = self
+            .selected_device()
+            .and_then(Device::share_guid)
+            .map(str::to_owned)
         else {
             return;
         };
@@ -412,45 +445,8 @@ impl App {
             .is_some_and(|guid| self.reconnect.contains_key(guid))
     }
 
-    pub fn device_actions(&self) -> Vec<DeviceAction> {
-        let Some(device) = self.selected_device() else {
-            return Vec::new();
-        };
-        if self.quitting
-            || self
-                .pending
-                .iter()
-                .any(|work| matches!(work, Pending::Manual))
-        {
-            return Vec::new();
-        }
-
-        let idle = !self.reconnecting();
-        let attached = device.attached();
-        let shared = device.persisted_guid.as_deref().is_some_and(is_guid);
-        let reconnect_enabled = self.reconnect_enabled(device);
-        let reconnecting = self
-            .pending
-            .iter()
-            .any(|work| matches!(work, Pending::Reconnect(guid) if device.persisted_guid.as_ref() == Some(guid)));
-
-        let mut actions = Vec::new();
-        if attached || reconnecting {
-            actions.push(DeviceAction::Detach);
-        } else if idle && device.bus().is_some() {
-            actions.push(DeviceAction::Attach);
-        }
-        if shared && (idle || reconnect_enabled && !attached && !reconnecting) {
-            actions.push(if reconnect_enabled {
-                DeviceAction::DisableReconnect
-            } else {
-                DeviceAction::EnableReconnect
-            });
-        }
-        if idle && shared && !attached {
-            actions.push(DeviceAction::Unshare);
-        }
-        actions
+    pub fn highlighted_choice(&self, device: &Device) -> DeviceChoice {
+        self.preview.unwrap_or(DeviceChoice::State(device.state()))
     }
 }
 
@@ -540,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_submits_the_selected_attach_action() {
+    fn enter_applies_the_target_without_submitting_intermediate_states() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -555,7 +551,12 @@ mod tests {
         assert!(requests.try_recv().is_err());
 
         press(&mut app, KeyCode::Right);
-        assert_eq!(app.selected_action, Some(DeviceAction::Attach));
+        assert_eq!(app.preview, Some(DeviceChoice::State(DeviceState::Shared)));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(
+            app.preview,
+            Some(DeviceChoice::State(DeviceState::Attached))
+        );
         assert!(requests.try_recv().is_err());
         press(&mut app, KeyCode::Enter);
 
@@ -567,11 +568,31 @@ mod tests {
                 ..
             }) if instance_id == CHOSEN
         ));
-        assert_eq!(app.selected_action, None);
+        assert_eq!(app.preview, None);
     }
 
     #[test]
-    fn switching_devices_resets_focus_before_unsharing() {
+    fn share_target_submits_a_bind_while_wsl_is_stopped() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, None, Some("1-1"), false)],
+            false,
+            None,
+        );
+
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
+
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Job::Change(Change { instance_id, action: Action::Share }) if instance_id == CHOSEN
+        ));
+    }
+
+    #[test]
+    fn switching_devices_discards_the_unapplied_target() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -585,7 +606,10 @@ mod tests {
         );
 
         press(&mut app, KeyCode::Left);
-        assert_eq!(app.selected_action, Some(DeviceAction::Unshare));
+        assert_eq!(
+            app.preview,
+            Some(DeviceChoice::State(DeviceState::Unshared))
+        );
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
         assert!(requests.try_recv().is_err());
@@ -604,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_clears_focus_when_the_selected_action_disappears() {
+    fn refresh_discards_a_target_that_became_unavailable() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -613,9 +637,27 @@ mod tests {
             true,
             None,
         );
-        press(&mut app, KeyCode::Left);
-        assert_eq!(app.selected_action, Some(DeviceAction::Unshare));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(
+            app.preview,
+            Some(DeviceChoice::State(DeviceState::Attached))
+        );
 
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), None, false)],
+            true,
+            None,
+        );
+        assert_eq!(app.preview, None);
+        press(&mut app, KeyCode::Enter);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn unshared_target_submits_one_guid_scoped_change_for_an_attached_device() {
+        let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
             &updates,
@@ -623,9 +665,29 @@ mod tests {
             true,
             None,
         );
-        assert_eq!(app.selected_action, None);
+        press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Enter);
+
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Job::Change(Change {
+                instance_id,
+                action: Action::Unshare(guid),
+            }) if instance_id == CHOSEN && guid == CHOSEN_SHARE
+        ));
         assert!(requests.try_recv().is_err());
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), true)],
+            true,
+            Some(Err("已取消管理员授权。".into())),
+        );
+        assert!(app.reconnect_enabled(app.selected_device().unwrap()));
     }
 
     #[test]
@@ -638,7 +700,7 @@ mod tests {
             true,
             None,
         );
-        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
 
         update(
@@ -696,6 +758,10 @@ mod tests {
         app.tick().unwrap();
         assert!(matches!(requests.try_recv().unwrap(), Job::Change(_)));
 
+        press(&mut app, KeyCode::Enter);
+        assert!(requests.try_recv().is_err());
+
+        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
         assert!(matches!(

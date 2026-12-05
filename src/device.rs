@@ -1,5 +1,12 @@
 use serde::Deserialize;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceState {
+    Unshared,
+    Shared,
+    Attached,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Device {
@@ -39,6 +46,20 @@ impl Device {
 
     pub fn attached(&self) -> bool {
         self.client_ip_address.is_some()
+    }
+
+    pub fn state(&self) -> DeviceState {
+        if self.attached() {
+            DeviceState::Attached
+        } else if self.persisted_guid.is_some() {
+            DeviceState::Shared
+        } else {
+            DeviceState::Unshared
+        }
+    }
+
+    pub fn share_guid(&self) -> Option<&str> {
+        self.persisted_guid.as_deref().filter(|guid| is_guid(guid))
     }
 
     pub fn vid_pid(&self) -> Option<String> {

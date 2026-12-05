@@ -39,6 +39,7 @@ pub enum AttachMode {
 
 pub enum Action {
     Attach(AttachMode),
+    Share,
     Detach,
     Unshare(String),
 }
@@ -85,6 +86,17 @@ fn apply(change: Change) -> Result<String, String> {
     let usbipd = usbipd_path()?;
     match change.action {
         Action::Attach(mode) => attach(&usbipd, &change.instance_id, mode),
+        Action::Share => {
+            let mut device = find_device(&usbipd, &change.instance_id)?;
+            if device.persisted_guid.is_none() {
+                request_admin(SHARE_FLAG, &change.instance_id)?;
+                device = find_shared_device(&usbipd, &change.instance_id)?;
+            }
+            if device.attached() {
+                return Err("设备已接入，请重新选择目标状态。".into());
+            }
+            Ok(format!("{} 已共享。", device.description))
+        }
         Action::Detach => {
             let device = find_device(&usbipd, &change.instance_id)?;
             if device.attached() {
@@ -100,8 +112,8 @@ fn apply(change: Change) -> Result<String, String> {
         }
         Action::Unshare(guid) => {
             let device = find_device(&usbipd, &change.instance_id)?;
-            if device.attached() || device.persisted_guid.as_deref() != Some(guid.as_str()) {
-                return Err("共享或接入状态已变化，请重新选择设备。".into());
+            if device.persisted_guid.as_deref() != Some(guid.as_str()) {
+                return Err("共享记录已变化，请重新选择设备。".into());
             }
             request_admin(UNSHARE_FLAG, &guid)?;
             Ok(format!("{} 已取消共享。", device.description))
@@ -127,10 +139,7 @@ fn attach(usbipd: &Path, instance_id: &str, mode: AttachMode) -> Result<String, 
         }
         request_admin(SHARE_FLAG, instance_id)?;
         check_wsl_ready().map_err(shared_error)?;
-        device = find_device(usbipd, instance_id).map_err(shared_error)?;
-        if device.persisted_guid.is_none() {
-            return Err("共享记录尚未建立，请刷新后重试。".into());
-        }
+        device = find_shared_device(usbipd, instance_id)?;
     }
     if device.attached() {
         return Ok(format!("{} 已接入。", device.description));
@@ -144,6 +153,15 @@ fn attach(usbipd: &Path, instance_id: &str, mode: AttachMode) -> Result<String, 
         }
     })?;
     Ok(format!("{} 已接入 WSL 2。", device.description))
+}
+
+fn find_shared_device(usbipd: &Path, instance_id: &str) -> Result<Device, String> {
+    let device = find_device(usbipd, instance_id).map_err(shared_error)?;
+    if device.persisted_guid.is_some() {
+        Ok(device)
+    } else {
+        Err("共享记录尚未建立，请刷新后重试。".into())
+    }
 }
 
 fn shared_error(error: String) -> String {
@@ -305,13 +323,10 @@ pub fn run_admin_mode(action: &str, selector: &str) -> Result<(), String> {
             }
         }
         UNSHARE_FLAG if is_guid(selector) => {
-            let current = devices(&usbipd)?
-                .into_iter()
-                .find(|device| device.persisted_guid.as_deref() == Some(selector));
-            if let Some(device) = current {
-                if device.attached() {
-                    return Err("请先断开设备，再取消共享。".into());
-                }
+            if devices(&usbipd)?
+                .iter()
+                .any(|device| device.persisted_guid.as_deref() == Some(selector))
+            {
                 usbipd_command(&usbipd, &["unbind", "--guid", selector])?;
             }
         }

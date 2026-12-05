@@ -2,14 +2,14 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, KeyCode};
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, DeviceAction};
-use crate::device::Device;
+use crate::app::{App, DeviceChoice};
+use crate::device::{Device, DeviceState};
 
 const QUIT_HINT: &str = "Q / Esc / Ctrl+C 退出";
 const MIN_WIDTH: usize = 28;
@@ -62,9 +62,6 @@ pub fn run() -> io::Result<()> {
         let size = terminal::size()?;
         let width = usize::from(size.0.saturating_sub(1));
         let height = usize::from(size.1);
-        if width < MIN_WIDTH || height < MIN_HEIGHT {
-            app.selected_action = None;
-        }
         let screen = layout(&app, width, height);
         if screen != previous || size != previous_size {
             draw(&mut output, &screen, width, size != previous_size)?;
@@ -73,6 +70,8 @@ pub fn run() -> io::Result<()> {
         }
         if event::poll(Duration::from_millis(80))?
             && let Event::Key(key) = event::read()?
+            && (width >= MIN_WIDTH && height >= MIN_HEIGHT
+                || !matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Enter))
         {
             app.key(key)?;
         }
@@ -148,9 +147,11 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
     });
 
     let device = app.selected_device();
-    let keys = footer(app, width);
+    let keys = footer(width);
     let rows_per_device = if narrow { 2 } else { 1 };
-    let info_room = height.saturating_sub(screen.len() + keys.len() + rows_per_device + 1);
+    let expanded_rows = usize::from(device.is_some());
+    let info_room =
+        height.saturating_sub(screen.len() + keys.len() + rows_per_device + expanded_rows + 1);
     let mut info = Vec::new();
     if let Some(device) = device {
         let detail = device_detail(app, device);
@@ -192,11 +193,14 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
         screen.push(Line::new(" 插入要接入 WSL 的 USB 设备。", Color::Grey));
     } else {
         let index = app.selected_index();
-        let visible = (room / rows_per_device).max(1);
+        let visible = (room.saturating_sub(expanded_rows) / rows_per_device).max(1);
         let start = index.unwrap_or(0).saturating_sub(visible - 1);
         for (index_in_list, item) in app.devices().iter().enumerate().skip(start).take(visible) {
             let selected = index == Some(index_in_list);
             show_device(&mut screen, app, item, selected, narrow, width);
+            if selected {
+                screen.push(state_row(app, item, width));
+            }
         }
     }
     let before_footer = height.saturating_sub(keys.len() + info.len() + 1);
@@ -240,24 +244,21 @@ fn show_device(
     narrow: bool,
     width: usize,
 ) {
-    let bus = device.bus().unwrap_or("—");
+    let bus = device.bus();
     let vid = device.vid_pid().unwrap_or_else(|| "—".into());
     let reconnect = if app.reconnect_enabled(device) {
         "自动"
     } else {
         "—"
     };
-    let (status, color) = if device.attached() {
-        ("● 已接入", Color::Green)
-    } else if device.bus_id.is_none() {
-        ("已拔出", Color::Grey)
-    } else if device.bus().is_none() {
-        ("不支持", Color::Yellow)
-    } else if device.persisted_guid.is_some() {
-        ("◇ 已共享", Color::Yellow)
-    } else {
-        ("○ 未共享", Color::Grey)
+    let (status, color) = match device.state() {
+        DeviceState::Attached => ("● 已接入", Color::Green),
+        _ if device.bus_id.is_none() => ("已拔出", Color::Grey),
+        _ if bus.is_none() => ("不支持", Color::Yellow),
+        DeviceState::Shared => ("◇ 已共享", Color::Yellow),
+        DeviceState::Unshared => ("○ 未共享", Color::Grey),
     };
+    let bus = bus.unwrap_or("—");
     let marker = if selected { " ▸ " } else { "   " };
     if narrow {
         let mut name = Line::new(format!("{marker}{}", device.description), Color::Reset);
@@ -284,6 +285,49 @@ fn show_device(
     }
 }
 
+fn state_row(app: &App, device: &Device, width: usize) -> Line {
+    let compact = width < 40;
+    let (indent, gap, divider) = if compact {
+        (" ", " ", " │ ")
+    } else {
+        ("    ", "  ", "  │  ")
+    };
+    let enabled = app.reconnect_enabled(device);
+    let highlighted = app.highlighted_choice(device);
+    let mut row = Line::new(indent, Color::Reset);
+    for (index, choice) in DeviceChoice::ALL.into_iter().enumerate() {
+        if index > 0 {
+            let separator = if choice == DeviceChoice::Reconnect {
+                divider
+            } else {
+                gap
+            };
+            row.add(separator, Color::Grey);
+        }
+        let label = match choice {
+            DeviceChoice::State(DeviceState::Unshared) => "未共享",
+            DeviceChoice::State(DeviceState::Shared) if compact => "共享",
+            DeviceChoice::State(DeviceState::Attached) if compact => "接入",
+            DeviceChoice::State(DeviceState::Shared) => "已共享",
+            DeviceChoice::State(DeviceState::Attached) => "已接入",
+            DeviceChoice::Reconnect => match (compact, enabled) {
+                (true, true) => "重连开",
+                (true, false) => "重连关",
+                (false, true) => "重连 开",
+                (false, false) => "重连 关",
+            },
+        };
+        if choice == highlighted {
+            row.add(format!("[{label}]"), Color::Cyan);
+        } else if choice.available(device) {
+            row.add(label, Color::Reset);
+        } else {
+            row.add(label, Color::DarkGrey);
+        }
+    }
+    row
+}
+
 fn device_detail(app: &App, device: &Device) -> String {
     if let Some(client) = &device.client_ip_address {
         return format!(" 客户端 {client}");
@@ -302,42 +346,23 @@ fn device_detail(app: &App, device: &Device) -> String {
     } else if device.is_forced {
         " 此设备处于强制共享。取消共享后可在 Windows 使用。".into()
     } else if device.persisted_guid.is_none() && device.bus().is_some() {
-        " 首次接入需要管理员授权共享。".into()
+        " 首次共享需要管理员授权。".into()
     } else {
         String::new()
     }
 }
 
-fn footer(app: &App, width: usize) -> Vec<Line> {
-    let mut action_row = Line::default();
-    for action in app.device_actions() {
-        let label = match action {
-            DeviceAction::Attach => "接入",
-            DeviceAction::Detach => "断开",
-            DeviceAction::EnableReconnect => "开启重连",
-            DeviceAction::DisableReconnect => "关闭重连",
-            DeviceAction::Unshare => "撤销共享",
-        };
-        if app.selected_action == Some(action) {
-            action_row.add(format!("[{label}]"), Color::Cyan);
-        } else {
-            action_row.add(format!(" {label} "), Color::Reset);
-        }
-    }
-
-    let mut rows = Vec::new();
-    if !action_row.parts.is_empty() {
-        rows.push(action_row);
-    }
-    let navigation = "↑↓ 设备  ←→ 动作  Enter 执行";
+fn footer(width: usize) -> Vec<Line> {
+    let navigation = "↑↓ 设备  ←→ 状态  Enter 应用";
     let shortcuts = format!("R 刷新 {QUIT_HINT}");
     if navigation.width() + 2 + shortcuts.width() <= width {
-        rows.push(Line::new(format!("{navigation}  {shortcuts}"), Color::Grey));
+        vec![Line::new(format!("{navigation}  {shortcuts}"), Color::Grey)]
     } else {
-        rows.push(Line::new(navigation, Color::Grey));
-        rows.push(Line::new(shortcuts, Color::Grey));
+        vec![
+            Line::new(navigation, Color::Grey),
+            Line::new(shortcuts, Color::Grey),
+        ]
     }
-    rows
 }
 
 fn fit(text: &str, width: usize) -> String {
