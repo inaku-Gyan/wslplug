@@ -8,10 +8,12 @@ use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlt
 use crossterm::{execute, queue};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::App;
-use crate::device::{Device, is_guid};
+use crate::app::{App, DeviceAction};
+use crate::device::Device;
 
 const QUIT_HINT: &str = "Q / Esc / Ctrl+C 退出";
+const MIN_WIDTH: usize = 28;
+const MIN_HEIGHT: usize = 10;
 
 #[derive(Default, PartialEq, Eq)]
 struct Line {
@@ -59,7 +61,11 @@ pub fn run() -> io::Result<()> {
     while !app.tick()? {
         let size = terminal::size()?;
         let width = usize::from(size.0.saturating_sub(1));
-        let screen = layout(&app, width, usize::from(size.1));
+        let height = usize::from(size.1);
+        if width < MIN_WIDTH || height < MIN_HEIGHT {
+            app.selected_action = None;
+        }
+        let screen = layout(&app, width, height);
         if screen != previous || size != previous_size {
             draw(&mut output, &screen, width, size != previous_size)?;
             previous = screen;
@@ -107,7 +113,7 @@ fn draw(output: &mut impl Write, screen: &[Line], width: usize, resized: bool) -
 
 fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
     let mut screen = vec![Line::new(" wslplug", Color::Cyan)];
-    if width < 28 || height < 10 {
+    if width < MIN_WIDTH || height < MIN_HEIGHT {
         screen[0].add("　请放大终端", Color::Yellow);
         screen.extend(
             wrap(&format!(" {QUIT_HINT}"), width)
@@ -142,7 +148,9 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
     });
 
     let device = app.selected_device();
-    let keys = footer(app, device, width);
+    let keys = footer(app, width);
+    let rows_per_device = if narrow { 2 } else { 1 };
+    let info_room = height.saturating_sub(screen.len() + keys.len() + rows_per_device + 1);
     let mut info = Vec::new();
     if let Some(device) = device {
         let detail = device_detail(app, device);
@@ -161,15 +169,17 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
         &app.notice
     };
     let tone = if app.error { Color::Red } else { Color::Grey };
+    let message_lines = wrap(message, width);
     let message_rows = if height >= 15 { 2 } else { 1 };
+    let message_rows = message_rows.min(info_room).min(message_lines.len());
+    info.truncate(info_room - message_rows);
     info.extend(
-        wrap(message, width)
+        message_lines
             .into_iter()
             .take(message_rows)
             .map(|part| Line::new(part, tone)),
     );
 
-    let rows_per_device = if narrow { 2 } else { 1 };
     let room = height.saturating_sub(screen.len() + keys.len() + info.len() + 1);
     if let Err(error) = &app.snapshot.usb {
         screen.extend(
@@ -298,41 +308,34 @@ fn device_detail(app: &App, device: &Device) -> String {
     }
 }
 
-fn footer(app: &App, device: Option<&Device>, width: usize) -> Vec<Line> {
-    let idle = !app.changing();
-    let attached = device.is_some_and(Device::attached);
-    let shared = device
-        .and_then(|device| device.persisted_guid.as_deref())
-        .is_some_and(is_guid);
-    let keys = [
-        ("↑↓ 选择", true),
-        (
-            "A 接入",
-            idle && device.and_then(Device::bus).is_some() && !attached,
-        ),
-        ("D 断开", app.can_detach()),
-        ("U 取消共享", idle && shared && !attached),
-        ("T 重连", idle && shared),
-        ("R 刷新", true),
-        (QUIT_HINT, true),
-    ];
-    let mut rows = vec![Line::default()];
-    let mut used = 0;
-    for (key, active) in keys {
-        let width_needed = key.width() + 2;
-        if used + width_needed > width {
-            rows.push(Line::default());
-            used = 0;
+fn footer(app: &App, width: usize) -> Vec<Line> {
+    let mut action_row = Line::default();
+    for action in app.device_actions() {
+        let label = match action {
+            DeviceAction::Attach => "接入",
+            DeviceAction::Detach => "断开",
+            DeviceAction::EnableReconnect => "开启重连",
+            DeviceAction::DisableReconnect => "关闭重连",
+            DeviceAction::Unshare => "撤销共享",
+        };
+        if app.selected_action == Some(action) {
+            action_row.add(format!("[{label}]"), Color::Cyan);
+        } else {
+            action_row.add(format!(" {label} "), Color::Reset);
         }
-        rows.last_mut().unwrap().add(
-            format!(" {key} "),
-            if active {
-                Color::Reset
-            } else {
-                Color::DarkGrey
-            },
-        );
-        used += width_needed;
+    }
+
+    let mut rows = Vec::new();
+    if !action_row.parts.is_empty() {
+        rows.push(action_row);
+    }
+    let navigation = "↑↓ 设备  ←→ 动作  Enter 执行";
+    let shortcuts = format!("R 刷新 {QUIT_HINT}");
+    if navigation.width() + 2 + shortcuts.width() <= width {
+        rows.push(Line::new(format!("{navigation}  {shortcuts}"), Color::Grey));
+    } else {
+        rows.push(Line::new(navigation, Color::Grey));
+        rows.push(Line::new(shortcuts, Color::Grey));
     }
     rows
 }

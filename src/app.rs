@@ -10,6 +10,15 @@ use crate::device::{Device, is_guid};
 
 const REFRESH_PERIOD: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceAction {
+    Attach,
+    Detach,
+    EnableReconnect,
+    DisableReconnect,
+    Unshare,
+}
+
 enum Pending {
     Refresh,
     Manual,
@@ -24,6 +33,7 @@ struct Retry {
 pub struct App {
     pub snapshot: Snapshot,
     pub selected: Option<String>,
+    pub selected_action: Option<DeviceAction>,
     pub notice: String,
     pub error: bool,
     reconnect: HashMap<String, Retry>,
@@ -48,6 +58,7 @@ impl App {
                 wsl_ready: Err("正在查询 WSL 2…".into()),
             },
             selected: None,
+            selected_action: None,
             notice: String::new(),
             error: false,
             reconnect: HashMap::new(),
@@ -81,6 +92,12 @@ impl App {
             } else {
                 self.try_reconnect(now)?;
             }
+        }
+        if self
+            .selected_action
+            .is_some_and(|action| !self.device_actions().contains(&action))
+        {
+            self.selected_action = None;
         }
         Ok(false)
     }
@@ -183,13 +200,12 @@ impl App {
         match key.code {
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
+            KeyCode::Left => self.move_action_selection(-1),
+            KeyCode::Right => self.move_action_selection(1),
+            KeyCode::Enter if key.kind == KeyEventKind::Press => self.execute_selected_action()?,
             KeyCode::Esc if key.kind == KeyEventKind::Press => self.quit(),
             KeyCode::Char(character) if key.kind == KeyEventKind::Press => {
                 match character.to_ascii_lowercase() {
-                    'a' if !self.changing() => self.attach()?,
-                    'd' if self.can_detach() => self.detach()?,
-                    'u' if !self.changing() => self.unshare()?,
-                    't' if !self.changing() => self.toggle_reconnect(),
                     'r' => self.next_refresh = Instant::now(),
                     'q' => self.quit(),
                     _ => {}
@@ -220,8 +236,40 @@ impl App {
             let id = devices[index].instance_id.clone();
             if self.selected.as_ref() != Some(&id) {
                 self.selected = Some(id);
+                self.selected_action = None;
                 self.report(String::new(), false);
             }
+        }
+    }
+
+    fn move_action_selection(&mut self, offset: isize) {
+        let actions = self.device_actions();
+        let current = self
+            .selected_action
+            .and_then(|selected| actions.iter().position(|action| *action == selected));
+        self.selected_action = match current {
+            Some(index) => actions.get(index.saturating_add_signed(offset).min(actions.len() - 1)),
+            None if offset < 0 => actions.last(),
+            None => actions.first(),
+        }
+        .copied();
+    }
+
+    fn execute_selected_action(&mut self) -> io::Result<()> {
+        let Some(action) = self.selected_action.take() else {
+            return Ok(());
+        };
+        if !self.device_actions().contains(&action) {
+            return Ok(());
+        }
+        match action {
+            DeviceAction::Attach => self.attach(),
+            DeviceAction::Detach => self.detach(),
+            DeviceAction::EnableReconnect | DeviceAction::DisableReconnect => {
+                self.toggle_reconnect();
+                Ok(())
+            }
+            DeviceAction::Unshare => self.unshare(),
         }
     }
 
@@ -258,27 +306,14 @@ impl App {
         let Some(device) = self.selected_device() else {
             return Ok(());
         };
-        let id = device.instance_id.clone();
-        let guid = device.persisted_guid.clone();
-        let attached = device.attached();
-        let reconnecting = guid.as_ref().is_some_and(|guid| {
-            self.pending
-                .iter()
-                .any(|pending| matches!(pending, Pending::Reconnect(current) if current == guid))
-        });
-        if let Some(guid) = guid {
+        let change = Change {
+            instance_id: device.instance_id.clone(),
+            action: Action::Detach,
+        };
+        if let Some(guid) = device.persisted_guid.clone() {
             self.reconnect.remove(&guid);
         }
-        if attached || reconnecting {
-            let change = Change {
-                instance_id: id,
-                action: Action::Detach,
-            };
-            self.submit(change, "正在断开…")?;
-        } else {
-            self.report("自动重连已关闭。".into(), false);
-        }
-        Ok(())
+        self.submit(change, "正在断开…")
     }
 
     fn unshare(&mut self) -> io::Result<()> {
@@ -377,14 +412,45 @@ impl App {
             .is_some_and(|guid| self.reconnect.contains_key(guid))
     }
 
-    pub fn can_detach(&self) -> bool {
-        !self
+    pub fn device_actions(&self) -> Vec<DeviceAction> {
+        let Some(device) = self.selected_device() else {
+            return Vec::new();
+        };
+        if self.quitting
+            || self
+                .pending
+                .iter()
+                .any(|work| matches!(work, Pending::Manual))
+        {
+            return Vec::new();
+        }
+
+        let idle = !self.reconnecting();
+        let attached = device.attached();
+        let shared = device.persisted_guid.as_deref().is_some_and(is_guid);
+        let reconnect_enabled = self.reconnect_enabled(device);
+        let reconnecting = self
             .pending
             .iter()
-            .any(|work| matches!(work, Pending::Manual))
-            && self
-                .selected_device()
-                .is_some_and(|device| device.attached() || self.reconnect_enabled(device))
+            .any(|work| matches!(work, Pending::Reconnect(guid) if device.persisted_guid.as_ref() == Some(guid)));
+
+        let mut actions = Vec::new();
+        if attached || reconnecting {
+            actions.push(DeviceAction::Detach);
+        } else if idle && device.bus().is_some() {
+            actions.push(DeviceAction::Attach);
+        }
+        if shared && (idle || reconnect_enabled && !attached && !reconnecting) {
+            actions.push(if reconnect_enabled {
+                DeviceAction::DisableReconnect
+            } else {
+                DeviceAction::EnableReconnect
+            });
+        }
+        if idle && shared && !attached {
+            actions.push(DeviceAction::Unshare);
+        }
+        actions
     }
 }
 
@@ -474,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn first_attach_submits_on_a_single_press() {
+    fn enter_submits_the_selected_attach_action() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -485,6 +551,13 @@ mod tests {
         );
 
         press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Enter);
+        assert!(requests.try_recv().is_err());
+
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.selected_action, Some(DeviceAction::Attach));
+        assert!(requests.try_recv().is_err());
+        press(&mut app, KeyCode::Enter);
 
         assert!(matches!(
             requests.try_recv().unwrap(),
@@ -494,20 +567,31 @@ mod tests {
                 ..
             }) if instance_id == CHOSEN
         ));
+        assert_eq!(app.selected_action, None);
     }
 
     #[test]
-    fn offline_unshare_submits_on_a_single_press() {
+    fn switching_devices_resets_focus_before_unsharing() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
             &updates,
-            vec![serial(CHOSEN, Some(CHOSEN_SHARE), None, false)],
+            vec![
+                serial(CHOSEN, Some(CHOSEN_SHARE), None, false),
+                serial(OTHER, Some(OTHER_SHARE), None, false),
+            ],
             true,
             None,
         );
 
-        press(&mut app, KeyCode::Char('u'));
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.selected_action, Some(DeviceAction::Unshare));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(requests.try_recv().is_err());
+
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Enter);
 
         assert!(matches!(
             requests.try_recv().unwrap(),
@@ -515,8 +599,33 @@ mod tests {
                 instance_id,
                 action: Action::Unshare(guid),
                 ..
-            }) if instance_id == CHOSEN && guid == CHOSEN_SHARE
+            }) if instance_id == OTHER && guid == OTHER_SHARE
         ));
+    }
+
+    #[test]
+    fn refresh_clears_focus_when_the_selected_action_disappears() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), false)],
+            true,
+            None,
+        );
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.selected_action, Some(DeviceAction::Unshare));
+
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), true)],
+            true,
+            None,
+        );
+        assert_eq!(app.selected_action, None);
+        press(&mut app, KeyCode::Enter);
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
@@ -529,7 +638,8 @@ mod tests {
             true,
             None,
         );
-        press(&mut app, KeyCode::Char('t'));
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Enter);
 
         update(
             &mut app,
@@ -580,11 +690,14 @@ mod tests {
             true,
             None,
         );
-        press(&mut app, KeyCode::Char('t'));
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
         app.tick().unwrap();
         assert!(matches!(requests.try_recv().unwrap(), Job::Change(_)));
 
-        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
         assert!(matches!(
             requests.try_recv().unwrap(),
             Job::Change(Change {
