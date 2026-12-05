@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue};
@@ -58,6 +58,7 @@ pub fn run() -> io::Result<()> {
 
     let mut previous = Vec::new();
     let mut previous_size = (0, 0);
+    let mut enter_down = false;
     while !app.tick()? {
         let size = terminal::size()?;
         let width = usize::from(size.0.saturating_sub(1));
@@ -68,13 +69,48 @@ pub fn run() -> io::Result<()> {
             previous = screen;
             previous_size = size;
         }
-        if event::poll(Duration::from_millis(80))?
-            && let Event::Key(key) = event::read()?
-            && (width >= MIN_WIDTH && height >= MIN_HEIGHT
-                || !matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Enter))
-        {
-            app.key(key)?;
+        if event::poll(Duration::from_millis(80))? {
+            handle_input(
+                &mut app,
+                &mut enter_down,
+                event::read()?,
+                width >= MIN_WIDTH && height >= MIN_HEIGHT,
+            )?;
         }
+    }
+    Ok(())
+}
+
+fn handle_input(
+    app: &mut App,
+    enter_down: &mut bool,
+    input: Event,
+    device_controls_visible: bool,
+) -> io::Result<()> {
+    match input {
+        Event::FocusGained
+        | Event::FocusLost
+        | Event::Key(KeyEvent {
+            code: KeyCode::Enter,
+            kind: KeyEventKind::Release,
+            ..
+        }) => *enter_down = false,
+        // Windows reports repeated key-down events as Press.
+        Event::Key(KeyEvent {
+            code: KeyCode::Enter,
+            ..
+        }) if *enter_down => {}
+        Event::Key(key) => {
+            if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
+                *enter_down = true;
+            }
+            if device_controls_visible
+                || !matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Enter)
+            {
+                app.key(key)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -318,7 +354,10 @@ fn state_row(app: &App, device: &Device, width: usize) -> Line {
                 (false, false) => "重连 关",
             },
         };
-        let inactive = matches!(choice, DeviceChoice::State(state) if state != actual);
+        let inactive = match choice {
+            DeviceChoice::State(state) => state != actual,
+            DeviceChoice::Reconnect => !enabled,
+        };
         let color = if inactive || !choice.available(device) {
             Color::DarkGrey
         } else {

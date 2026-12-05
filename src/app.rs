@@ -296,20 +296,26 @@ impl App {
         {
             return Ok(());
         }
-        let Some(choice) = self.preview.take() else {
+        let Some(choice) = self.preview else {
             return Ok(());
         };
         if !self
             .selected_device()
             .is_some_and(|device| choice.available(device))
         {
+            self.preview = None;
             return Ok(());
         }
         match choice {
-            DeviceChoice::State(DeviceState::Unshared) => self.unshare(),
-            DeviceChoice::State(DeviceState::Shared) => self.set_shared(),
-            DeviceChoice::State(DeviceState::Attached) => self.attach(),
             DeviceChoice::Reconnect => self.toggle_reconnect(),
+            DeviceChoice::State(state) => {
+                self.preview = None;
+                match state {
+                    DeviceState::Unshared => self.unshare(),
+                    DeviceState::Shared => self.set_shared(),
+                    DeviceState::Attached => self.attach(),
+                }
+            }
         }
     }
 
@@ -703,6 +709,35 @@ mod tests {
         );
         assert!(app.reconnect.is_empty());
         assert!(app.error);
+        assert_eq!(app.preview, Some(DeviceChoice::Reconnect));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn toggling_reconnect_keeps_the_same_focus_after_refresh() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        update(
+            &mut app,
+            &updates,
+            vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), true)],
+            true,
+            None,
+        );
+        press(&mut app, KeyCode::Right);
+
+        for enabled in [true, false] {
+            press(&mut app, KeyCode::Enter);
+            update(
+                &mut app,
+                &updates,
+                vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), true)],
+                true,
+                None,
+            );
+            let device = app.selected_device().unwrap();
+            assert_eq!(app.reconnect_enabled(device), enabled);
+            assert_eq!(app.highlighted_choice(device), DeviceChoice::Reconnect);
+        }
         assert!(requests.try_recv().is_err());
     }
 
@@ -783,6 +818,7 @@ mod tests {
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
 
+        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Enter);
@@ -873,11 +909,8 @@ mod tests {
         app.tick().unwrap();
         assert!(matches!(requests.try_recv().unwrap(), Job::Change(_)));
 
-        press(&mut app, KeyCode::Enter);
-        assert!(requests.try_recv().is_err());
-
         press(&mut app, KeyCode::Left);
-        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Enter);
         assert!(matches!(
             requests.try_recv().unwrap(),
