@@ -5,15 +5,10 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::backend::{self, Action, AttachMode, Change, Distro, Job, Reply, Snapshot};
+use crate::backend::{self, Action, AttachMode, Change, Job, Reply, Snapshot};
 use crate::device::{Device, is_guid};
 
 const REFRESH_PERIOD: Duration = Duration::from_secs(2);
-
-pub struct DistributionPicker {
-    pub choices: Vec<Option<String>>,
-    pub cursor: usize,
-}
 
 enum Pending {
     Refresh,
@@ -29,8 +24,6 @@ struct Retry {
 pub struct App {
     pub snapshot: Snapshot,
     pub selected: Option<String>,
-    pub distribution: Option<String>,
-    pub distribution_picker: Option<DistributionPicker>,
     pub notice: String,
     pub error: bool,
     reconnect: HashMap<String, Retry>,
@@ -52,11 +45,9 @@ impl App {
         Self {
             snapshot: Snapshot {
                 usb: Err("正在读取 USB 设备…".into()),
-                wsl: Err("正在查询 WSL 2…".into()),
+                wsl_ready: Err("正在查询 WSL 2…".into()),
             },
             selected: None,
-            distribution: None,
-            distribution_picker: None,
             notice: String::new(),
             error: false,
             reconnect: HashMap::new(),
@@ -87,7 +78,7 @@ impl App {
             if now >= self.next_refresh {
                 self.send(Job::Refresh, Pending::Refresh)?;
                 self.next_refresh = now + REFRESH_PERIOD;
-            } else if self.distribution_picker.is_none() {
+            } else {
                 self.try_reconnect(now)?;
             }
         }
@@ -114,13 +105,7 @@ impl App {
             }
         }
 
-        let previous_target = self.target().ok().map(|distro| distro.name.clone());
-        let next_target =
-            reply.snapshot.wsl.as_ref().ok().and_then(|distros| {
-                backend::target_distro(distros, self.distribution.as_deref()).ok()
-            });
-        let target_changed =
-            next_target.is_some_and(|distro| Some(&distro.name) != previous_target.as_ref());
+        let wsl_became_ready = self.snapshot.wsl_ready.is_err() && reply.snapshot.wsl_ready.is_ok();
         if let Ok(devices) = &reply.snapshot.usb {
             self.reconnect.retain(|guid, retry| {
                 let Some(device) = devices
@@ -134,7 +119,7 @@ impl App {
                         device.persisted_guid.as_ref() == Some(guid) && device.bus().is_some()
                     })
                 });
-                if device.bus().is_some() && !was_present || target_changed {
+                if device.bus().is_some() && !was_present || wsl_became_ready {
                     retry.next_attempt = Instant::now();
                     retry.failures = 0;
                 }
@@ -155,7 +140,7 @@ impl App {
     }
 
     fn try_reconnect(&mut self, now: Instant) -> io::Result<()> {
-        if self.target().is_err() {
+        if self.snapshot.wsl_ready.is_err() {
             return Ok(());
         }
         let Some((instance_id, guid)) = self
@@ -175,7 +160,6 @@ impl App {
         self.send(
             Job::Change(Change {
                 instance_id,
-                distribution: self.distribution.clone(),
                 action: Action::Attach(AttachMode::Reconnect(guid.clone())),
             }),
             Pending::Reconnect(guid),
@@ -196,25 +180,6 @@ impl App {
         {
             return Ok(());
         }
-        if let Some(picker) = &mut self.distribution_picker {
-            match key.code {
-                KeyCode::Esc => self.distribution_picker = None,
-                KeyCode::Up => picker.cursor = picker.cursor.saturating_sub(1),
-                KeyCode::Down => picker.cursor = (picker.cursor + 1).min(picker.choices.len() - 1),
-                KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                    self.distribution = picker.choices[picker.cursor].clone();
-                    self.distribution_picker = None;
-                    for retry in self.reconnect.values_mut() {
-                        retry.next_attempt = Instant::now();
-                        retry.failures = 0;
-                    }
-                    self.report("已选择接入的执行环境。".into(), false);
-                }
-                _ => {}
-            }
-            return Ok(());
-        }
-
         match key.code {
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
@@ -224,7 +189,6 @@ impl App {
                     'd' if self.can_detach() => self.detach()?,
                     'u' if !self.changing() => self.unshare()?,
                     't' if !self.changing() => self.toggle_reconnect(),
-                    'w' if !self.changing() => self.pick_distribution(),
                     'r' => self.next_refresh = Instant::now(),
                     'q' => self.quit(),
                     _ => {}
@@ -267,15 +231,14 @@ impl App {
         else {
             return Ok(());
         };
-        if let Err(error) = self.target() {
-            self.report(error, true);
+        if let Err(error) = &self.snapshot.wsl_ready {
+            self.report(error.clone(), true);
             self.next_refresh = Instant::now();
             return Ok(());
         }
         let is_shared = device.persisted_guid.is_some();
         let change = Change {
             instance_id: device.instance_id.clone(),
-            distribution: self.distribution.clone(),
             action: Action::Attach(if is_shared {
                 AttachMode::Shared
             } else {
@@ -308,7 +271,6 @@ impl App {
         if attached || reconnecting {
             let change = Change {
                 instance_id: id,
-                distribution: None,
                 action: Action::Detach,
             };
             self.submit(change, "正在断开…")?;
@@ -331,7 +293,6 @@ impl App {
         };
         let change = Change {
             instance_id: device.instance_id.clone(),
-            distribution: None,
             action: Action::Unshare(guid.clone()),
         };
         self.submit(change, "正在取消共享…")
@@ -361,18 +322,6 @@ impl App {
             );
             self.report("已开启自动重连，本次运行有效。".into(), false);
         }
-    }
-
-    fn pick_distribution(&mut self) {
-        let mut choices = vec![None];
-        if let Ok(distros) = &self.snapshot.wsl {
-            choices.extend(distros.iter().map(|distro| Some(distro.name.clone())));
-        }
-        let cursor = choices
-            .iter()
-            .position(|choice| choice == &self.distribution)
-            .unwrap_or(0);
-        self.distribution_picker = Some(DistributionPicker { choices, cursor });
     }
 
     fn submit(&mut self, change: Change, notice: &str) -> io::Result<()> {
@@ -436,13 +385,6 @@ impl App {
                 .selected_device()
                 .is_some_and(|device| device.attached() || self.reconnect_enabled(device))
     }
-
-    pub fn target(&self) -> Result<&Distro, String> {
-        backend::target_distro(
-            self.snapshot.wsl.as_deref().map_err(Clone::clone)?,
-            self.distribution.as_deref(),
-        )
-    }
 }
 
 #[cfg(test)]
@@ -478,7 +420,7 @@ mod tests {
         app: &mut App,
         updates: &Sender<Reply>,
         devices: Vec<Device>,
-        ubuntu_ready: bool,
+        wsl_ready: bool,
         outcome: Option<Result<String, String>>,
     ) {
         assert!(
@@ -486,18 +428,11 @@ mod tests {
                 .send(Reply {
                     snapshot: Snapshot {
                         usb: Ok(devices),
-                        wsl: Ok(vec![
-                            Distro {
-                                name: "Ubuntu".into(),
-                                running: ubuntu_ready,
-                                default: true
-                            },
-                            Distro {
-                                name: "Debian".into(),
-                                running: true,
-                                default: false
-                            },
-                        ]),
+                        wsl_ready: if wsl_ready {
+                            Ok(())
+                        } else {
+                            Err("请先打开一个 WSL 2 终端。".into())
+                        },
                     },
                     outcome,
                 })
@@ -557,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_waits_for_preferred_distro_and_follows_the_share_across_ports() {
+    fn reconnect_waits_for_wsl_and_follows_the_share_across_ports() {
         let (mut app, requests, updates) = app_with_test_worker();
         update(
             &mut app,
@@ -566,9 +501,6 @@ mod tests {
             true,
             None,
         );
-        press(&mut app, KeyCode::Char('w'));
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('t'));
 
         update(
@@ -605,7 +537,6 @@ mod tests {
             panic!("expected a reconnect")
         };
         assert_eq!(change.instance_id, CHOSEN);
-        assert_eq!(change.distribution.as_deref(), Some("Ubuntu"));
         assert!(
             matches!(change.action, Action::Attach(AttachMode::Reconnect(guid)) if guid == CHOSEN_SHARE)
         );

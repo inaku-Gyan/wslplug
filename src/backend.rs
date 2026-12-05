@@ -26,16 +26,9 @@ use crate::device::{Device, is_guid, parse_state};
 pub const SHARE_FLAG: &str = "--bind-device-instance";
 pub const UNSHARE_FLAG: &str = "--unbind-share";
 
-#[derive(Debug)]
-pub struct Distro {
-    pub name: String,
-    pub running: bool,
-    pub default: bool,
-}
-
 pub struct Snapshot {
     pub usb: Result<Vec<Device>, String>,
-    pub wsl: Result<Vec<Distro>, String>,
+    pub wsl_ready: Result<(), String>,
 }
 
 pub enum AttachMode {
@@ -52,7 +45,6 @@ pub enum Action {
 
 pub struct Change {
     pub instance_id: String,
-    pub distribution: Option<String>,
     pub action: Action,
 }
 
@@ -79,7 +71,7 @@ pub fn start() -> io::Result<(Sender<Job>, Receiver<Reply>)> {
                 };
                 let snapshot = Snapshot {
                     usb: usbipd_path().and_then(|path| devices(&path)),
-                    wsl: read_wsl(),
+                    wsl_ready: check_wsl_ready(),
                 };
                 if send_reply.send(Reply { snapshot, outcome }).is_err() {
                     break;
@@ -89,37 +81,10 @@ pub fn start() -> io::Result<(Sender<Job>, Receiver<Reply>)> {
     Ok((send_job, replies))
 }
 
-pub fn target_distro<'a>(
-    distros: &'a [Distro],
-    selection: Option<&str>,
-) -> Result<&'a Distro, String> {
-    if let Some(name) = selection {
-        let distro = distros
-            .iter()
-            .find(|distro| distro.name == name)
-            .ok_or_else(|| format!("找不到 WSL 2 发行版 {name}。用 W 选择执行环境。"))?;
-        return if distro.running {
-            Ok(distro)
-        } else {
-            Err(format!("等待 {name} 启动。"))
-        };
-    }
-    distros
-        .iter()
-        .find(|distro| distro.default && distro.running)
-        .or_else(|| distros.iter().find(|distro| distro.running))
-        .ok_or_else(|| "请先打开一个 WSL 2 终端。".into())
-}
-
 fn apply(change: Change) -> Result<String, String> {
     let usbipd = usbipd_path()?;
     match change.action {
-        Action::Attach(mode) => attach(
-            &usbipd,
-            &change.instance_id,
-            change.distribution.as_deref(),
-            mode,
-        ),
+        Action::Attach(mode) => attach(&usbipd, &change.instance_id, mode),
         Action::Detach => {
             let device = find_device(&usbipd, &change.instance_id)?;
             if device.attached() {
@@ -144,13 +109,8 @@ fn apply(change: Change) -> Result<String, String> {
     }
 }
 
-fn attach(
-    usbipd: &Path,
-    instance_id: &str,
-    selection: Option<&str>,
-    mode: AttachMode,
-) -> Result<String, String> {
-    let mut distro = target_distro(&read_wsl()?, selection)?.name.clone();
+fn attach(usbipd: &Path, instance_id: &str, mode: AttachMode) -> Result<String, String> {
+    check_wsl_ready()?;
     let mut device = find_device(usbipd, instance_id)?;
     if let AttachMode::Reconnect(expected) = &mode
         && device.persisted_guid.as_ref() != Some(expected)
@@ -166,10 +126,7 @@ fn attach(
             return Err("设备需要先共享。".into());
         }
         request_admin(SHARE_FLAG, instance_id)?;
-        distro = target_distro(&read_wsl().map_err(shared_error)?, selection)
-            .map_err(shared_error)?
-            .name
-            .clone();
+        check_wsl_ready().map_err(shared_error)?;
         device = find_device(usbipd, instance_id).map_err(shared_error)?;
         if device.persisted_guid.is_none() {
             return Err("共享记录尚未建立，请刷新后重试。".into());
@@ -179,8 +136,7 @@ fn attach(
         return Ok(format!("{} 已接入。", device.description));
     }
     let bus = device.bus().ok_or("设备当前没有可用的 BUSID。")?;
-    let distribution_arg = format!("--wsl={distro}");
-    usbipd_command(usbipd, &["attach", &distribution_arg, "--busid", bus]).map_err(|error| {
+    usbipd_command(usbipd, &["attach", "--wsl", "--busid", bus]).map_err(|error| {
         if shared_now {
             shared_error(error)
         } else {
@@ -225,7 +181,7 @@ fn usbipd_path() -> Result<PathBuf, String> {
     }
 }
 
-fn read_wsl() -> Result<Vec<Distro>, String> {
+fn check_wsl_ready() -> Result<(), String> {
     let mut directory = vec![0_u16; 32768];
     // The buffer is writable for the full size supplied to GetSystemDirectoryW.
     let len =
@@ -238,33 +194,21 @@ fn read_wsl() -> Result<Vec<Distro>, String> {
         command(&wsl)
             .env("WSL_UTF8", "1")
             .args(["--list", "--verbose"]),
-        "读取 WSL 发行版",
+        "查询 WSL 2 状态",
     )?;
-    Ok(parse_wsl(&decode(&result.stdout)))
+    if has_running_wsl2(&decode(&result.stdout)) {
+        Ok(())
+    } else {
+        Err("请先打开一个 WSL 2 终端。".into())
+    }
 }
 
-fn parse_wsl(output: &str) -> Vec<Distro> {
-    // The WSL CLI emits a default marker and English state names in its verbose table.
-    output
-        .lines()
-        .filter_map(|row| {
-            let default = row.starts_with("* ");
-            let row = row
-                .strip_prefix("* ")
-                .or_else(|| row.strip_prefix("  "))?
-                .trim_end();
-            let (columns, version) = row.rsplit_once(char::is_whitespace)?;
-            if version != "2" {
-                return None;
-            }
-            let (name, state) = columns.trim_end().rsplit_once(char::is_whitespace)?;
-            Some(Distro {
-                name: name.trim().to_owned(),
-                running: state == "Running",
-                default,
-            })
-        })
-        .collect()
+fn has_running_wsl2(output: &str) -> bool {
+    // STATE and VERSION are the trailing columns, even for names containing spaces.
+    output.lines().any(|row| {
+        let mut columns = row.split_whitespace().rev();
+        columns.next() == Some("2") && columns.next() == Some("Running")
+    })
 }
 
 fn command(executable: &Path) -> Command {
@@ -453,21 +397,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn target_selection_handles_wsl1_and_stopped_distributions() {
-        let output = concat!(
+    fn readiness_requires_a_running_wsl2_distribution() {
+        let waiting = concat!(
             "  NAME             STATE           VERSION\r\n",
             "* Ubuntu           Stopped         2\r\n",
-            "  Debian Work      Running         2\r\n",
             "  Legacy           Running         1\r\n",
         );
+        assert!(!has_running_wsl2(waiting));
+
+        let output = format!("{waiting}  Debian Work      Running         2\r\n");
         let utf16: Vec<u8> = output.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let distros = parse_wsl(&decode(&utf16));
-        assert_eq!(distros.len(), 2);
-        assert_eq!(target_distro(&distros, None).unwrap().name, "Debian Work");
-        assert!(target_distro(&distros, Some("Ubuntu")).is_err());
-        assert_eq!(
-            target_distro(&distros, Some("Debian Work")).unwrap().name,
-            "Debian Work"
-        );
+        assert!(has_running_wsl2(&decode(&utf16)));
     }
 }

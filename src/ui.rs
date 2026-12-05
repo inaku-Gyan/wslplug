@@ -8,7 +8,7 @@ use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlt
 use crossterm::{execute, queue};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, DistributionPicker};
+use crate::app::App;
 use crate::device::{Device, is_guid};
 
 #[derive(Default, PartialEq, Eq)]
@@ -112,27 +112,13 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
         return screen;
     }
 
-    if let Some(picker) = &app.distribution_picker {
-        show_distribution_picker(app, picker, &mut screen, height);
-        return screen;
-    }
-
     screen[0].add("   Windows → WSL 2", Color::Grey);
-    let requested = app.distribution.as_deref().unwrap_or("自动");
-    let target = app.target();
-    let target_text = match &target {
-        Ok(distro) if app.distribution.is_none() => format!(" 自动 · {}", distro.name),
-        Ok(distro) => format!(" {} · 运行中", distro.name),
-        Err(_) => format!(" {requested} · 等待 WSL 2"),
-    };
-    screen.push(Line::new(
-        target_text,
-        if target.is_ok() {
-            Color::Green
-        } else {
-            Color::Yellow
-        },
-    ));
+    let wsl = &app.snapshot.wsl_ready;
+    screen.push(if wsl.is_ok() {
+        Line::new(" WSL 2 已就绪", Color::Green)
+    } else {
+        Line::new(" 等待 WSL 2", Color::Yellow)
+    });
 
     let narrow = width < 62;
     screen.push(if narrow {
@@ -153,7 +139,7 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
     let keys = footer(app, device, width);
     let mut info = Vec::new();
     if let Some(device) = device {
-        let detail = device_detail(app, device, &target);
+        let detail = device_detail(app, device);
         info.extend(
             wrap(&detail, width)
                 .into_iter()
@@ -164,7 +150,7 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
     let message = if app.reconnecting() {
         " 正在自动接入 WSL 2…"
     } else if app.notice.is_empty() {
-        target.as_ref().err().map(String::as_str).unwrap_or("")
+        wsl.as_ref().err().map(String::as_str).unwrap_or("")
     } else {
         &app.notice
     };
@@ -282,19 +268,15 @@ fn show_device(
     }
 }
 
-fn device_detail(
-    app: &App,
-    device: &Device,
-    target: &Result<&crate::backend::Distro, String>,
-) -> String {
+fn device_detail(app: &App, device: &Device) -> String {
     if let Some(client) = &device.client_ip_address {
         return format!(" 客户端 {client}");
     }
     if app.reconnect_enabled(device) {
         return if device.bus_id.is_none() {
             " 自动重连已开启 · 等待设备插入".into()
-        } else if let Err(error) = target {
-            format!(" 自动重连已开启 · {error}")
+        } else if app.snapshot.wsl_ready.is_err() {
+            " 自动重连已开启 · 等待 WSL 2".into()
         } else {
             " 自动重连已开启 · 等待接入".into()
         };
@@ -325,7 +307,6 @@ fn footer(app: &App, device: Option<&Device>, width: usize) -> Vec<Line> {
         ("D 断开", app.can_detach()),
         ("U 取消共享", idle && shared && !attached),
         ("T 重连", idle && shared),
-        ("W 发行版", idle),
         ("R 刷新", true),
         ("Q 退出", true),
     ];
@@ -348,38 +329,6 @@ fn footer(app: &App, device: Option<&Device>, width: usize) -> Vec<Line> {
         used += width_needed;
     }
     rows
-}
-
-fn show_distribution_picker(
-    app: &App,
-    picker: &DistributionPicker,
-    screen: &mut Vec<Line>,
-    height: usize,
-) {
-    screen.push(Line::default());
-    screen.push(Line::new(" WSL 2 执行环境", Color::Cyan));
-    let visible = height.saturating_sub(6).max(1);
-    let start = picker.cursor.saturating_sub(visible - 1);
-    for (index, choice) in picker.choices.iter().enumerate().skip(start).take(visible) {
-        let label = if let Some(name) = choice {
-            let running = app.snapshot.wsl.as_ref().is_ok_and(|list| {
-                list.iter()
-                    .any(|distro| distro.name == *name && distro.running)
-            });
-            format!("{name} · {}", if running { "运行中" } else { "已停止" })
-        } else {
-            "自动 · 优先使用运行中的默认发行版".into()
-        };
-        let selected = index == picker.cursor;
-        let mut row = Line::new(
-            format!(" {} {label}", if selected { "▸" } else { " " }),
-            Color::Reset,
-        );
-        row.selected = selected;
-        screen.push(row);
-    }
-    screen.push(Line::default());
-    screen.push(Line::new(" ↑↓ 浏览    Enter 选定    Esc 返回", Color::Cyan));
 }
 
 fn fit(text: &str, width: usize) -> String {
