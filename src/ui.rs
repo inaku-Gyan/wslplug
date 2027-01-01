@@ -233,6 +233,8 @@ impl Ui {
             let index = app.selected_index();
             if let Some(i) = index {
                 self.first = self.first.clamp((i + 1).saturating_sub(visible), i);
+            } else {
+                self.first = 0;
             }
             let devices = app.devices();
             self.first = self.first.min(devices.len().saturating_sub(visible));
@@ -655,12 +657,11 @@ mod tests {
         let mut app = App::with_worker(jobs, replies);
         let mut list = devices();
         list[0].client_ip_address = None;
-        app.selected = Some(list[0].instance_id.clone());
         app.snapshot = Snapshot {
             usb: Ok(list),
             wsl_ready: Ok(()),
         };
-        for code in [KeyCode::Right, KeyCode::Enter] {
+        for code in [KeyCode::Down, KeyCode::Right, KeyCode::Enter] {
             app.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
         }
         updates
@@ -759,6 +760,54 @@ mod tests {
         assert_eq!(press(KeyCode::Up).0, 2);
         assert_eq!(press(KeyCode::Up).0, 1);
         assert_eq!(press(KeyCode::Up).0, 0);
+    }
+
+    #[test]
+    fn removing_the_selected_device_only_scrolls_to_fill_the_last_page() {
+        let (jobs, _requests) = mpsc::channel();
+        let (updates, replies) = mpsc::channel();
+        let mut app = App::with_worker(jobs, replies);
+        let mut ui = Ui::default();
+        let mut refresh = |app: &mut App, list| {
+            updates
+                .send(Reply {
+                    snapshot: Snapshot {
+                        usb: Ok(list),
+                        wsl_ready: Ok(()),
+                    },
+                    outcome: None,
+                    output: String::new(),
+                })
+                .unwrap();
+            app.tick().unwrap();
+            let text = render(&mut ui, app, 79, 16);
+            (ui.first, text)
+        };
+        let (_, initial) = refresh(&mut app, devices());
+        assert!(!initial.contains("[共享"));
+        for _ in 0..4 {
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+                .unwrap();
+        }
+        let (start, before) = refresh(&mut app, devices());
+        assert_eq!(start, 1);
+        assert!(before.contains("4 / 5") && before.contains("↓ 1 台"));
+        let mut remaining = devices();
+        remaining.remove(3);
+        let (start, after) = refresh(&mut app, remaining);
+        assert_eq!(start, 1);
+        assert!(after.contains("4 / 4") && !after.contains("↓ 1 台"));
+        assert!(
+            after
+                .lines()
+                .nth(10)
+                .unwrap()
+                .contains("Unsupported device")
+        );
+        let (start, last) = refresh(&mut app, devices().into_iter().take(3).collect());
+        assert_eq!(start, 0);
+        assert!(last.contains("3 / 3") && !last.contains("↑ 1 台"));
+        assert!(last.lines().nth(10).unwrap().contains("STM32 STLink"));
     }
 
     #[test]

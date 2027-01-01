@@ -29,13 +29,27 @@ struct Retry {
     failures: u32,
 }
 
+struct Selection {
+    instance_id: String,
+    index: usize,
+}
+
+impl Selection {
+    fn at(devices: &[Device], index: usize) -> Option<Self> {
+        let index = index.min(devices.len().saturating_sub(1));
+        Some(Self {
+            instance_id: devices.get(index)?.instance_id.clone(),
+            index,
+        })
+    }
+}
+
 pub struct App {
     pub snapshot: Snapshot,
-    pub selected: Option<String>,
+    selection: Option<Selection>,
     feedback: HashMap<String, Feedback>,
     focused_switch: DeviceSwitch,
     reconnect: HashMap<String, Retry>,
-    initial_selection: bool,
     quitting: bool,
     pending: VecDeque<Job>,
     next_refresh: Instant,
@@ -55,11 +69,10 @@ impl App {
                 usb: Err(USB_LOADING.into()),
                 wsl_ready: Err(WSL_LOADING.into()),
             },
-            selected: None,
+            selection: None,
             feedback: HashMap::new(),
             focused_switch: DeviceSwitch::Share,
             reconnect: HashMap::new(),
-            initial_selection: false,
             quitting: false,
             pending: VecDeque::new(),
             next_refresh: Instant::now(),
@@ -123,15 +136,15 @@ impl App {
                     self.reconnect.remove(guid);
                 }
             }
-            if !self.initial_selection {
-                self.selected = devices.first().map(|device| device.instance_id.clone());
-                self.initial_selection = self.selected.is_some();
-            } else if self
-                .selected
-                .as_ref()
-                .is_some_and(|id| !devices.iter().any(|device| &device.instance_id == id))
-            {
-                self.selected = None;
+            if let Some(selection) = &mut self.selection {
+                if let Some(index) = devices
+                    .iter()
+                    .position(|d| d.instance_id == selection.instance_id)
+                {
+                    selection.index = index;
+                } else {
+                    self.selection = Selection::at(devices, selection.index);
+                }
             }
         }
         self.snapshot = reply.snapshot;
@@ -254,17 +267,15 @@ impl App {
 
     fn move_selection(&mut self, offset: isize) {
         let devices = self.devices();
-        if !devices.is_empty() {
-            let index = if let Some(index) = self.selected_index() {
-                index.saturating_add_signed(offset).min(devices.len() - 1)
-            } else if offset < 0 {
-                devices.len() - 1
-            } else {
-                0
-            };
-            let id = devices[index].instance_id.clone();
-            self.selected = Some(id);
+        if devices.is_empty() {
+            return;
         }
+        let index = match self.selected_index() {
+            Some(index) => index.saturating_add_signed(offset),
+            None if offset < 0 => devices.len() - 1,
+            None => 0,
+        };
+        self.selection = Selection::at(devices, index);
     }
 
     fn move_switch(&mut self, offset: isize) {
@@ -366,9 +377,8 @@ impl App {
         {
             return error;
         }
-        self.selected
-            .as_ref()
-            .and_then(|id| self.feedback.get(id))
+        self.selected_device()
+            .and_then(|device| self.feedback.get(&device.instance_id))
             .map_or("", |info| &info.output)
     }
 
@@ -428,10 +438,9 @@ impl App {
     }
 
     pub fn selected_index(&self) -> Option<usize> {
-        let id = self.selected.as_ref()?;
-        self.devices()
-            .iter()
-            .position(|device| &device.instance_id == id)
+        // A failed query hides the selection until the next valid snapshot.
+        self.snapshot.usb.as_ref().ok()?;
+        Some(self.selection.as_ref()?.index)
     }
 
     pub fn selected_device(&self) -> Option<&Device> {
@@ -570,6 +579,101 @@ mod tests {
     }
 
     #[test]
+    fn startup_and_repopulation_wait_for_an_arrow_key() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        let devices = || {
+            vec![
+                serial(CHOSEN, None, Some("1-1"), false),
+                serial(OTHER, None, Some("1-2"), false),
+            ]
+        };
+        for (key, expected) in [(KeyCode::Down, CHOSEN), (KeyCode::Up, OTHER)] {
+            update(&mut app, &updates, devices(), true, None);
+            assert_eq!(app.selected_index(), None);
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.focused_switch(), DeviceSwitch::Share);
+            assert!(requests.try_recv().is_err());
+            press(&mut app, key);
+            assert_eq!(app.selected_device().unwrap().instance_id, expected);
+            update(&mut app, &updates, vec![], true, None);
+            assert!(app.selected_device().is_none());
+        }
+    }
+
+    #[test]
+    fn unsharing_offline_devices_keeps_the_index_or_selects_the_new_last_device() {
+        let (mut app, requests, updates) = app_with_test_worker();
+        let online = || serial("online", None, Some("1-1"), false);
+        let last = || serial(OTHER, Some(OTHER_SHARE), None, false);
+        update(
+            &mut app,
+            &updates,
+            vec![
+                online(),
+                serial(CHOSEN, Some(CHOSEN_SHARE), None, false),
+                last(),
+            ],
+            true,
+            None,
+        );
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        for (id, remaining, index) in [
+            (CHOSEN, vec![online(), last()], 1),
+            (OTHER, vec![online()], 0),
+        ] {
+            assert_eq!(app.focused_switch(), DeviceSwitch::Share);
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(
+                requests.try_recv().unwrap(),
+                Job::Change(Change { instance_id, action: Action::Unshare(_) }) if instance_id == id
+            ));
+            update(
+                &mut app,
+                &updates,
+                remaining,
+                true,
+                Some(Ok(ChangeOutcome::Done)),
+            );
+            assert_eq!(app.selected_index(), Some(index));
+            assert!(app.message(app.selected_device().unwrap()).is_none());
+            assert!(requests.try_recv().is_err());
+        }
+        assert_eq!(app.selected_device().unwrap().instance_id, "online");
+    }
+
+    #[test]
+    fn selection_survives_reordering_and_query_errors() {
+        let (mut app, _requests, updates) = app_with_test_worker();
+        let list = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| serial(id, None, Some("1-1"), false))
+                .collect()
+        };
+        update(&mut app, &updates, list(&["a", "b", "c"]), true, None);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right);
+        update(&mut app, &updates, list(&["b", "a", "c", "d"]), true, None);
+        assert_eq!(app.selected_index(), Some(1));
+        assert_eq!(app.selected_device().unwrap().instance_id, "a");
+        app.update(Reply {
+            snapshot: Snapshot {
+                usb: Err("query failed".into()),
+                wsl_ready: Ok(()),
+            },
+            outcome: None,
+            output: String::new(),
+        });
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected_index(), None);
+        update(&mut app, &updates, list(&["b", "c", "d"]), true, None);
+        assert_eq!(app.selected_index(), Some(1));
+        assert_eq!(app.selected_device().unwrap().instance_id, "c");
+        assert_eq!(app.focused_switch(), DeviceSwitch::Attach);
+    }
+
+    #[test]
     fn actual_attachment_overrides_command_error_and_prevents_another_retry() {
         let (mut app, requests, updates) = app_with_test_worker();
         let devices = |attached| {
@@ -579,6 +683,7 @@ mod tests {
             ]
         };
         update(&mut app, &updates, devices(false), true, None);
+        press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
@@ -621,6 +726,7 @@ mod tests {
         let (mut app, requests, updates) = app_with_test_worker();
         let devices = |attached| vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), attached)];
         update(&mut app, &updates, devices(false), true, None);
+        press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
         requests.try_recv().unwrap();
@@ -644,6 +750,7 @@ mod tests {
         let (mut app, requests, updates) = app_with_test_worker();
         let devices = |attached| vec![serial(CHOSEN, Some(CHOSEN_SHARE), Some("1-1"), attached)];
         update(&mut app, &updates, devices(false), true, None);
+        press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
@@ -706,6 +813,7 @@ mod tests {
             true,
             None,
         );
+        press(&mut app, KeyCode::Down);
 
         press(&mut app, KeyCode::Right);
         assert_eq!(app.focused_switch(), DeviceSwitch::Attach);
@@ -760,6 +868,7 @@ mod tests {
             false,
             None,
         );
+        press(&mut app, KeyCode::Down);
 
         press(&mut app, KeyCode::Enter);
 
@@ -782,6 +891,7 @@ mod tests {
             false,
             None,
         );
+        press(&mut app, KeyCode::Down);
         for _ in 0..2 {
             press(&mut app, KeyCode::Right);
         }
@@ -821,7 +931,7 @@ mod tests {
             true,
             None,
         );
-        assert_eq!(app.selected.as_deref(), Some(OTHER));
+        assert_eq!(app.selected_device().unwrap().instance_id, OTHER);
         assert_eq!(switch_values(&app), [true, false, false]);
         press(&mut app, KeyCode::Up);
         assert_eq!(app.focused_switch(), DeviceSwitch::Reconnect);
@@ -843,6 +953,7 @@ mod tests {
             true,
             None,
         );
+        press(&mut app, KeyCode::Down);
         for _ in 0..2 {
             press(&mut app, KeyCode::Right);
         }
@@ -882,6 +993,7 @@ mod tests {
             true,
             None,
         );
+        press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Right);
 
@@ -913,11 +1025,12 @@ mod tests {
             true,
             None,
         );
+        press(&mut app, KeyCode::Down);
 
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Down);
         assert_eq!(app.focused_switch(), DeviceSwitch::Attach);
-        assert_eq!(app.selected.as_deref(), Some(OTHER));
+        assert_eq!(app.selected_device().unwrap().instance_id, OTHER);
         press(&mut app, KeyCode::Enter);
         assert!(requests.try_recv().is_err());
 
@@ -932,6 +1045,22 @@ mod tests {
                 ..
             }) if instance_id == OTHER && guid == OTHER_SHARE
         ));
+
+        // Moving while unshare is pending must not let its reply steal focus.
+        press(&mut app, KeyCode::Up);
+        update(
+            &mut app,
+            &updates,
+            vec![
+                serial("online-1", None, Some("1-1"), false),
+                serial("online-2", None, Some("1-2"), false),
+                serial(CHOSEN, Some(CHOSEN_SHARE), None, false),
+            ],
+            true,
+            Some(Ok(ChangeOutcome::Done)),
+        );
+        assert_eq!(app.selected_device().unwrap().instance_id, CHOSEN);
+        assert_eq!(app.selected_index(), Some(2));
     }
 
     #[test]
@@ -944,6 +1073,7 @@ mod tests {
             true,
             None,
         );
+        press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Right);
         update(
             &mut app,
@@ -990,6 +1120,7 @@ mod tests {
             true,
             None,
         );
+        press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
@@ -1039,6 +1170,7 @@ mod tests {
             true,
             None,
         );
+        press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
@@ -1092,6 +1224,7 @@ mod tests {
             true,
             None,
         );
+        press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Enter);
