@@ -14,6 +14,7 @@ pub struct Device {
     pub description: String,
     pub bus_id: Option<String>,
     pub persisted_guid: Option<String>,
+    #[serde(rename = "ClientIPAddress", alias = "ClientIpAddress")]
     pub client_ip_address: Option<String>,
     pub is_forced: bool,
 }
@@ -109,6 +110,20 @@ pub fn is_guid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usbipd_client_ip_marks_a_connected_device_as_attached() {
+        let devices = parse_state(
+            br#"{"Devices":[
+            {"InstanceId":"USB\\VID_1A86&PID_7523\\A","Description":"Test USB","BusId":"1-4",
+             "PersistedGuid":"21437641-289b-4ccc-a64d-497f52487564","ClientIPAddress":"172.23.0.2",
+             "IsForced":false,"StubInstanceId":null}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(devices[0].client_ip_address.as_deref(), Some("172.23.0.2"));
+        assert_eq!(devices[0].state(), DeviceState::Attached);
+    }
 
     #[test]
     fn offline_share_keeps_its_identity_without_a_bus_address() {
