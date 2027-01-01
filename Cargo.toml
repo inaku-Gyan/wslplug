@@ -1,6 +1,6 @@
 [package]
 name = "wslplug"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Windows terminal UI for forwarding USB devices to WSL 2"
 license = "MIT"
