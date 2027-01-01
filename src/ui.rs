@@ -10,6 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, DeviceSwitch};
 use crate::device::{Device, DeviceState};
+use crate::feedback::Tone;
 
 const QUIT_HINT: &str = "Q / Esc / Ctrl+C 退出";
 const MIN_WIDTH: usize = 28;
@@ -200,21 +201,22 @@ fn layout(app: &App, width: usize, height: usize) -> Vec<Line> {
     }
     let unavailable =
         device.and_then(|device| app.switch_unavailable_reason(device, app.focused_switch()));
-    let (message, tone) = if let Some(reason) = unavailable {
-        (reason, Color::Yellow)
-    } else if app.error {
-        (app.notice.as_str(), Color::Red)
-    } else if app.reconnecting() {
-        (" 正在自动接入 WSL 2…", Color::Grey)
-    } else if app.notice.is_empty() {
+    let (message, tone) = if let Some((text, tone)) = device.and_then(|d| app.message(d)) {
         (
-            wsl.as_ref().err().map(String::as_str).unwrap_or(""),
-            Color::Grey,
+            text,
+            match tone {
+                Tone::Success => Color::Green,
+                Tone::Error => Color::Red,
+                Tone::Busy => Color::Cyan,
+                Tone::Waiting => Color::Yellow,
+            },
         )
+    } else if let Some(reason) = unavailable {
+        (reason.to_owned(), Color::Yellow)
     } else {
-        (app.notice.as_str(), Color::Grey)
+        (app.output().to_owned(), Color::Grey)
     };
-    let message_lines = wrap(message, width);
+    let message_lines = wrap(&message, width);
     let message_rows = if height >= 15 { 2 } else { 1 };
     let message_rows = message_rows.min(info_room).min(message_lines.len());
     info.truncate(info_room - message_rows);

@@ -5,6 +5,8 @@ mod backend;
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
+mod feedback;
+#[cfg(windows)]
 mod ui;
 
 #[cfg(windows)]
@@ -22,8 +24,11 @@ fn main() -> std::process::ExitCode {
             return ExitCode::SUCCESS;
         }
         Some(action @ (backend::SHARE_FLAG | backend::UNSHARE_FLAG)) => {
-            let result = match (args.next(), args.next()) {
-                (Some(selector), None) => backend::run_admin_mode(action, &selector),
+            let result = match (args.next(), args.next(), args.next()) {
+                (Some(selector), None, None) => backend::run_admin_mode(action, &selector, None),
+                (Some(selector), Some(id), None) if let Ok(pid) = id.parse::<u32>() => {
+                    backend::run_admin_mode(action, &selector, Some(pid))
+                }
                 _ => Err("缺少共享设备的标识。".into()),
             };
             return match result {
