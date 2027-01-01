@@ -30,6 +30,7 @@ use crate::device::{Device, is_guid, parse_state};
 
 pub const SHARE_FLAG: &str = "--bind-device-instance";
 pub const UNSHARE_FLAG: &str = "--unbind-share";
+pub const WSL_STOPPED: &str = "请先打开一个 WSL 2 终端。";
 
 pub struct Snapshot {
     pub usb: Result<Vec<Device>, String>,
@@ -149,6 +150,7 @@ fn attach(
     mode: AttachMode,
     output: &mut String,
 ) -> Result<(), String> {
+    check_wsl_ready()?;
     let mut device = find_device(usbipd, instance_id)?;
     if let AttachMode::Reconnect(expected) = &mode
         && device.persisted_guid.as_ref() != Some(expected)
@@ -158,7 +160,6 @@ fn attach(
     if device.attached() {
         return Ok(());
     }
-    check_wsl_ready()?;
     if device.persisted_guid.is_none() {
         if !matches!(mode, AttachMode::AllowShare) {
             return Err("设备需要先共享。".into());
@@ -233,7 +234,7 @@ fn check_wsl_ready() -> Result<(), String> {
     if has_running_wsl2(&decode(&result.stdout)) {
         Ok(())
     } else {
-        Err("请先打开一个 WSL 2 终端。".into())
+        Err(WSL_STOPPED.into())
     }
 }
 

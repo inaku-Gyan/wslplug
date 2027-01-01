@@ -10,6 +10,8 @@ use crate::device::Device;
 use crate::feedback::{Feedback, Message, Tone};
 
 const REFRESH_PERIOD: Duration = Duration::from_secs(2);
+pub const USB_LOADING: &str = "正在读取 USB 设备…";
+pub const WSL_LOADING: &str = "正在查询 WSL 2…";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceSwitch {
@@ -50,8 +52,8 @@ impl App {
     pub(crate) fn with_worker(jobs: Sender<Job>, replies: Receiver<Reply>) -> Self {
         Self {
             snapshot: Snapshot {
-                usb: Err("正在读取 USB 设备…".into()),
-                wsl_ready: Err("正在查询 WSL 2…".into()),
+                usb: Err(USB_LOADING.into()),
+                wsl_ready: Err(WSL_LOADING.into()),
             },
             selected: None,
             feedback: HashMap::new(),
@@ -353,11 +355,14 @@ impl App {
     }
 
     pub fn output(&self) -> &str {
-        if let Err(error) = &self.snapshot.usb {
+        if let Err(error) = &self.snapshot.usb
+            && error != USB_LOADING
+        {
             return error;
         }
         if let Err(error) = &self.snapshot.wsl_ready
-            && error != "请先打开一个 WSL 2 终端。"
+            && error != backend::WSL_STOPPED
+            && error != WSL_LOADING
         {
             return error;
         }
@@ -391,8 +396,13 @@ impl App {
             if device.bus_id.is_none() {
                 return Some(("自动重连已开启，等待设备插入。".into(), Tone::Waiting));
             }
-            if self.snapshot.wsl_ready.is_err() {
-                return Some(("自动重连已开启，等待 WSL 2 启动。".into(), Tone::Waiting));
+            if let Err(error) = &self.snapshot.wsl_ready {
+                let text = if error == backend::WSL_STOPPED {
+                    "自动重连已开启，等待 WSL 2 启动。"
+                } else {
+                    "暂时无法查询 WSL 2，自动重连已暂停。"
+                };
+                return Some((text.into(), Tone::Waiting));
             }
             if retry.failures > 0
                 && let Some((reason, Tone::Error)) = &message
@@ -479,7 +489,13 @@ impl App {
             });
         }
         if switch == DeviceSwitch::Attach && !device.attached() {
-            return self.snapshot.wsl_ready.as_ref().err().map(String::as_str);
+            return self.snapshot.wsl_ready.as_ref().err().map(|error| {
+                if error == backend::WSL_STOPPED {
+                    backend::WSL_STOPPED
+                } else {
+                    "无法查询 WSL 2，请按 R 刷新。"
+                }
+            });
         }
         None
     }

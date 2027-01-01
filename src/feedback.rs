@@ -155,9 +155,9 @@ fn failure(action: &Action, device: Option<&Device>, error: &str) -> Message {
     } else if device.is_none_or(|d| d.bus_id.is_none()) && matches!(action, Action::Attach(_)) {
         "设备已拔出，请重新插入后再接入。"
     } else if error.contains("请先打开") || lower.contains("no running wsl") {
-        "无法接入，请先打开一个 WSL 2 终端。"
+        "接入未完成，请先打开一个 WSL 2 终端。"
     } else if lower.contains("already attached") {
-        "客户端报告设备已连接，但尚未确认。请按 R 刷新。"
+        "usbipd 提示设备已连接，但尚未确认。请按 R 刷新。"
     } else if lower.contains("access is denied") || lower.contains("access denied") {
         "权限不足，请检查管理员授权后重试。"
     } else if lower.contains("busy") || lower.contains("in use") {
@@ -168,6 +168,7 @@ fn failure(action: &Action, device: Option<&Device>, error: &str) -> Message {
         "usbipd 服务未运行，请启动服务后重试。"
     } else {
         match action {
+            Action::Attach(_) if error.is_empty() => "尚未检测到连接，请按 R 刷新后重试。",
             Action::Attach(_) if device.is_some_and(|d| d.persisted_guid.is_some()) => {
                 "设备已共享，但接入失败。请检查下方输出，按 R 刷新后重试。"
             }
