@@ -16,6 +16,9 @@ use crate::feedback::Tone;
 const QUIT_HINT: &str = "Q / Esc / Ctrl+C 退出";
 const MIN_WIDTH: usize = 28;
 const MIN_HEIGHT: usize = 10;
+const DEVICE_HEIGHT: usize = 4;
+// Borders and padding, compact IDs, a gap, and three switches with focus slots.
+const INLINE_WIDTH: usize = 4 + 15 + 1 + 33;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Line {
@@ -33,6 +36,10 @@ impl Line {
 
     fn add(&mut self, text: impl Into<String>, color: Color) {
         self.parts.push((text.into(), color));
+    }
+
+    fn width(&self) -> usize {
+        self.parts.iter().map(|(text, _)| text.width()).sum()
     }
 }
 
@@ -83,6 +90,7 @@ struct Ui {
     enter_down: bool,
     can_expand: bool,
     expanded: Option<OutputView>,
+    first: usize,
 }
 
 impl Ui {
@@ -189,27 +197,21 @@ impl Ui {
 
         let mut screen = vec![header(app, width)];
         let keys = footer(width, height);
-        let mut room = height - screen.len() - keys.len();
+        let room = height - screen.len() - keys.len();
         let selected = app.selected_device();
-        let mut switches = selected.map_or_else(Vec::new, |d| switch_rows(app, d, width));
-        let mut notes = selected.map_or_else(Vec::new, |d| device_notes(app, d, width));
-
-        // Reserve the name, identifiers and all controls before allocating
-        // lines to messages and output. Even the smallest layout is operable.
-        let text_room = room - 2 - switches.len();
+        let controls_below = width < INLINE_WIDTH && selected.is_some();
+        let reserved = usize::from(controls_below) + usize::from(selected.is_some());
+        let minimum = if app.devices().is_empty() {
+            2
+        } else {
+            DEVICE_HEIGHT + reserved
+        };
         let output = output_lines(app.output(), width);
-        let min_output = if output.is_empty() { 0 } else { 2 };
-        notes.truncate(text_room.saturating_sub(min_output).min(3));
-        let preview = output
-            .len()
-            .min(4)
-            .min(text_room.saturating_sub(notes.len() + 1));
+        let preview = output.len().min(4).min(room.saturating_sub(minimum + 1));
         self.can_expand = preview < output.len();
-        if preview > 0 {
-            room -= preview + 1;
-        }
+        let room = room - preview - usize::from(preview > 0);
 
-        if app.snapshot.usb.is_err() || app.devices().is_empty() {
+        if app.devices().is_empty() {
             let (text, color) = match &app.snapshot.usb {
                 Err(error) if error == USB_LOADING => (USB_LOADING, Color::Cyan),
                 Err(_) => (
@@ -227,32 +229,44 @@ impl Ui {
                     .map(|s| Line::new(format!("  {s}"), color)),
             );
         } else {
-            let available = room - switches.len() - notes.len();
-            let gap = usize::from(available >= 8);
-            let pad = usize::from(available >= 11 && selected.is_some());
-            let note_pad = usize::from(available >= 16 && !notes.is_empty());
-            let visible = (available - pad - note_pad) / (2 + gap);
+            let visible = (room - reserved) / DEVICE_HEIGHT;
             let index = app.selected_index();
-            let start = index
-                .unwrap_or(0)
-                .saturating_sub(visible / 2)
-                .min(app.devices().len().saturating_sub(visible));
-            for (i, device) in app.devices().iter().enumerate().skip(start).take(visible) {
-                if gap > 0 {
-                    screen.push(Line::default());
+            if let Some(i) = index {
+                self.first = self.first.clamp((i + 1).saturating_sub(visible), i);
+            }
+            let devices = app.devices();
+            self.first = self.first.min(devices.len().saturating_sub(visible));
+            let end = (self.first + visible).min(devices.len());
+            for (offset, device) in devices[self.first..end].iter().enumerate() {
+                let i = self.first + offset;
+                let above = if i == self.first { self.first } else { 0 };
+                let below = if i + 1 == end { devices.len() - end } else { 0 };
+                screen.extend(device_rows(
+                    app,
+                    device,
+                    Some(i) == index,
+                    width,
+                    above,
+                    below,
+                ));
+            }
+            // Only use spare rows for wrapping. Keep narrow-screen switches
+            // anchored even when the next device has no hint or a longer one.
+            if let Some(device) = selected {
+                let before_notes = room + 1 - usize::from(controls_below);
+                let note_rows =
+                    (before_notes - screen.len()).min(if controls_below { 3 } else { 2 });
+                let notes = device_notes(app, device, width, note_rows);
+                let reserved = if controls_below {
+                    note_rows
+                } else {
+                    notes.len()
+                };
+                screen.resize_with(before_notes - reserved, Line::default);
+                if controls_below {
+                    screen.push(switch_line(app, device, width));
                 }
-                let chosen = Some(i) == index;
-                screen.extend(device_rows(app, device, chosen, width));
-                if chosen {
-                    if pad > 0 {
-                        screen.push(Line::default());
-                    }
-                    screen.append(&mut switches);
-                    if note_pad > 0 {
-                        screen.push(Line::default());
-                    }
-                    screen.append(&mut notes);
-                }
+                screen.extend(notes);
             }
         }
         screen.resize_with(room + 1, Line::default);
@@ -295,7 +309,31 @@ fn header(app: &App, width: usize) -> Line {
     line
 }
 
-fn device_rows(app: &App, device: &Device, selected: bool, width: usize) -> [Line; 2] {
+fn frame_rule(width: usize, color: Color, top: bool, hidden: usize) -> Line {
+    let (left, right, arrow) = if top {
+        ('┌', '┐', '↑')
+    } else {
+        ('└', '┘', '↓')
+    };
+    if hidden == 0 {
+        return Line::new(format!("{left}{}{right}", "─".repeat(width - 2)), color);
+    }
+    let hint = format!(" {arrow} {hidden} 台 ");
+    let span = width - 2 - hint.width();
+    let mut line = Line::new(format!("{left}{}", "─".repeat(span / 2)), color);
+    line.add(hint, Color::Grey);
+    line.add(format!("{}{right}", "─".repeat(span - span / 2)), color);
+    line
+}
+
+fn device_rows(
+    app: &App,
+    device: &Device,
+    selected: bool,
+    width: usize,
+    above: usize,
+    below: usize,
+) -> [Line; DEVICE_HEIGHT] {
     let (status, color) = match device.state() {
         DeviceState::Attached => ("● 已接入", Color::Green),
         _ if device.bus_id.is_none() => ("× 已拔出", Color::DarkGrey),
@@ -303,47 +341,58 @@ fn device_rows(app: &App, device: &Device, selected: bool, width: usize) -> [Lin
         DeviceState::Shared => ("◇ 已共享", Color::Yellow),
         DeviceState::Unshared => ("○ 未共享", Color::Grey),
     };
-    let compact = width < 40;
-    let indent = if compact { "  " } else { "    " };
-    let arrow = if compact { "▸ " } else { "  ▸ " };
-    let mut name = Line::new(if selected { arrow } else { indent }, Color::Cyan);
-    let space = width - indent.len() - status.width() - if compact { 1 } else { 2 };
-    name.add(cell(&device.description, space - 1), Color::Reset);
+    let border = if selected {
+        Color::Cyan
+    } else {
+        Color::DarkGrey
+    };
+    let inner = width - 4;
+    let mut name = Line::new("│ ", border);
+    name.add(
+        cell(&device.description, inner - status.width() - 1),
+        if selected { Color::White } else { Color::Reset },
+    );
     if selected {
         name.bold = Some(1);
     }
     name.add(format!(" {status}"), color);
+    name.add(" │", border);
 
     let vid = device.vid_pid().unwrap_or_else(|| "—".into());
-    let bus = device.bus().unwrap_or("—");
-    let meta = if compact {
-        format!("{indent}{bus}   {vid}")
-    } else {
-        format!("{indent}BUSID  {}    VID:PID  {vid}", cell(bus, 5))
+    let bus = cell(device.bus().unwrap_or("—"), 5);
+    let meta = match width {
+        86.. => format!("BUSID  {bus}    VID:PID  {vid}"),
+        72.. | 44..INLINE_WIDTH => format!("BUSID {bus}   VID:PID {vid}"),
+        _ => format!("{bus} {vid}"),
     };
-    let mut ids = Line::new(&meta, Color::DarkGrey);
-    if !selected && app.reconnect_enabled(device) && meta.width() + 12 <= width {
-        ids.add("   自动重连", Color::Cyan);
-    }
-    [name, ids]
+    let mut right = if selected && width >= INLINE_WIDTH {
+        switch_line(app, device, inner - meta.width() - 1)
+    } else if !selected && app.reconnect_enabled(device) {
+        Line::new("自动重连", Color::Cyan)
+    } else {
+        Line::default()
+    };
+    let mut ids = Line::new("│ ", border);
+    ids.add(cell(&meta, inner - right.width()), Color::DarkGrey);
+    ids.parts.append(&mut right.parts);
+    ids.add(" │", border);
+    [
+        frame_rule(width, border, true, above),
+        name,
+        ids,
+        frame_rule(width, border, false, below),
+    ]
 }
 
-fn switch_rows(app: &App, device: &Device, width: usize) -> Vec<Line> {
-    let (indent, gap, spacing) = match width {
-        50.. => ("    ", "    ", "  "),
-        40.. => ("   ", " ", " "),
-        32.. => (" ", " ", ""),
-        _ => ("  ", "  ", " "),
+fn switch_line(app: &App, device: &Device, width: usize) -> Line {
+    let (gap, spacing) = match width {
+        45.. => ("    ", "  "),
+        36.. => (" ", " "),
+        _ => (" ", ""),
     };
-    let mut rows = Vec::new();
-    let mut row = Line::new(indent, Color::Reset);
+    let compact = width < 33;
+    let mut row = Line::default();
     for (index, switch) in DeviceSwitch::ALL.into_iter().enumerate() {
-        if index == 2 && width < 32 {
-            rows.push(row);
-            row = Line::new(indent, Color::Reset);
-        } else if index > 0 {
-            row.add(gap, Color::Reset);
-        }
         let label = match switch {
             DeviceSwitch::Share => "共享",
             DeviceSwitch::Attach => "接入",
@@ -360,17 +409,19 @@ fn switch_rows(app: &App, device: &Device, width: usize) -> Vec<Line> {
         } else {
             Color::Grey
         };
-        let focus = switch == app.focused_switch();
-        let pad = if (32..40).contains(&width) { "" } else { " " };
-        row.add(if focus { "[" } else { pad }, Color::Cyan);
+        if index > 0 && !(compact && unavailable) {
+            row.add(gap, Color::Reset);
+        }
+        let focused = switch == app.focused_switch();
+        let pad = if compact { "" } else { " " };
+        row.add(if focused { "[" } else { pad }, Color::Cyan);
         row.add(format!("{marker}{label}{spacing}{value}"), color);
-        row.add(if focus { "]" } else { pad }, Color::Cyan);
+        row.add(if focused { "]" } else { pad }, Color::Cyan);
     }
-    rows.push(row);
-    rows
+    row
 }
 
-fn device_notes(app: &App, device: &Device, width: usize) -> Vec<Line> {
+fn device_notes(app: &App, device: &Device, width: usize, rows: usize) -> Vec<Line> {
     let (text, color) = if let Some((text, tone)) = app.message(device) {
         let (mark, color) = match tone {
             Tone::Success => ("✓", Color::Green),
@@ -392,14 +443,30 @@ fn device_notes(app: &App, device: &Device, width: usize) -> Vec<Line> {
     } else {
         return Vec::new();
     };
-    let indent = if width < 40 { "  " } else { "    " };
-    wrap(&text, width - indent.len())
+    let label = if width < 40 { " " } else { "  提示  " };
+    let indent = " ".repeat(label.width());
+    let space = width - label.width();
+    let parts = wrap(&text, space);
+    let more = parts.len() > rows;
+    parts
         .into_iter()
-        .map(|s| Line::new(format!("{indent}{s}"), color))
+        .take(rows)
+        .enumerate()
+        .map(|(i, mut s)| {
+            let mut line = Line::new(if i == 0 { label } else { &indent }, Color::DarkGrey);
+            if more && i + 1 == rows {
+                s = fit(&format!("{s}…"), space);
+            }
+            line.add(s, color);
+            line
+        })
         .collect()
 }
 
 fn footer(width: usize, height: usize) -> Vec<Line> {
+    if height == MIN_HEIGHT && width < INLINE_WIDTH {
+        return vec![Line::new("↑↓ ←→ Enter切换 R刷新 Q退出", Color::Grey)];
+    }
     let mut lines = Vec::new();
     if height >= 12 {
         lines.push(Line::new("─".repeat(width), Color::DarkGrey));
@@ -414,7 +481,7 @@ fn footer(width: usize, height: usize) -> Vec<Line> {
     } else {
         format!("R 刷新  {QUIT_HINT}")
     };
-    if height < 20 && navigation.width() + 4 + shortcuts.width() <= width {
+    if height <= 32 && navigation.width() + 4 + shortcuts.width() <= width {
         lines.push(Line::new(
             format!("{navigation}    {shortcuts}"),
             Color::Grey,
@@ -636,6 +703,109 @@ mod tests {
         assert_eq!(text.matches("[接入").count(), 1);
         assert_eq!(text.matches("自动重连").count(), 1);
         assert!(!text.contains("输出"));
+        assert!(!text.contains('▸'));
+        assert!(!text.contains(" 台 "));
+        let lines = ui.layout(&app, 79, 26);
+        for i in 0..app.devices().len() {
+            let start = 1 + i * DEVICE_HEIGHT;
+            let frame = &lines[start..start + DEVICE_HEIGHT];
+            let color = if i == 0 { Color::Cyan } else { Color::DarkGrey };
+            for (row, (left, right)) in
+                frame
+                    .iter()
+                    .zip([('┌', '┐'), ('│', '│'), ('│', '│'), ('└', '┘')])
+            {
+                assert_eq!(row.width(), 79);
+                let first = row.parts.first().unwrap();
+                let last = row.parts.last().unwrap();
+                assert!(first.0.starts_with(left) && last.0.ends_with(right));
+                assert_eq!((first.1, last.1), (color, color));
+            }
+            assert_eq!(frame[1].bold, (i == 0).then_some(1));
+        }
+    }
+
+    #[test]
+    fn only_crossing_the_edge_scrolls_and_counts_hidden_devices() {
+        let mut ui = Ui::default();
+        let mut app = app_with_output("");
+        let mut press = |code| {
+            ui.handle_input(
+                &mut app,
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                79,
+                16,
+            )
+            .unwrap();
+            let text = render(&mut ui, &app, 79, 16);
+            assert_eq!(text.matches('┌').count(), 3);
+            assert_eq!(text.matches('┘').count(), 3);
+            (ui.first, text)
+        };
+        let (start, text) = press(KeyCode::Down);
+        assert_eq!(start, 0);
+        assert!(text.lines().nth(12).unwrap().contains("↓ 2 台"));
+        assert!(!text.contains("↑ 1 台"));
+        assert_eq!(press(KeyCode::Down).0, 0);
+        let (start, text) = press(KeyCode::Down);
+        assert_eq!(start, 1);
+        assert!(text.lines().nth(1).unwrap().contains("↑ 1 台"));
+        assert!(text.lines().nth(12).unwrap().contains("↓ 1 台"));
+        let (start, text) = press(KeyCode::Down);
+        assert_eq!(start, 2);
+        assert!(text.lines().nth(1).unwrap().contains("↑ 2 台"));
+        assert!(!text.contains("↓ 1 台"));
+        assert_eq!(press(KeyCode::Up).0, 2);
+        assert_eq!(press(KeyCode::Up).0, 2);
+        assert_eq!(press(KeyCode::Up).0, 1);
+        assert_eq!(press(KeyCode::Up).0, 0);
+    }
+
+    #[test]
+    fn resizing_keeps_the_selected_frame_and_moves_controls_only_on_narrow_screens() {
+        let mut ui = Ui::default();
+        let mut app = app_with_output("");
+        for _ in 0..2 {
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+                .unwrap();
+        }
+        let narrow = render(&mut ui, &app, 28, 10);
+        assert_eq!(ui.first, 2);
+        assert!(narrow.lines().nth(1).unwrap().contains("↑ 2 台"));
+        assert!(narrow.lines().nth(2).unwrap().contains("STM32 STLink"));
+        assert!(narrow.lines().nth(4).unwrap().contains("↓ 2 台"));
+        assert!(narrow.lines().skip(5).any(|line| line.contains("[接入")));
+        let wide = render(&mut ui, &app, 100, 30);
+        assert_eq!(ui.first, 0);
+        assert!(wide.lines().nth(11).unwrap().contains("[接入"));
+        assert!(!wide.contains(" 台 "));
+    }
+
+    #[test]
+    fn narrow_switches_stay_put_as_feedback_wraps_or_disappears() {
+        let mut ui = Ui::default();
+        let mut app = app_with_output("");
+        let controls_at =
+            |screen: &str| screen.lines().position(|s| s.contains("自动重连")).unwrap();
+        let before = render(&mut ui, &app, 28, 20);
+        for _ in 0..2 {
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+                .unwrap();
+        }
+        let empty = render(&mut ui, &app, 28, 20);
+        for code in [KeyCode::Down, KeyCode::Right, KeyCode::Enter] {
+            app.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+        }
+        let wrapped = render(&mut ui, &app, 28, 20);
+        assert!(
+            wrapped
+                .lines()
+                .nth(controls_at(&wrapped) + 2)
+                .unwrap()
+                .contains("插入")
+        );
+        assert_eq!(controls_at(&before), controls_at(&wrapped));
+        assert_eq!(controls_at(&empty), controls_at(&wrapped));
     }
 
     #[test]
@@ -662,12 +832,11 @@ mod tests {
     fn controls_and_status_fit_even_with_long_output() {
         let mut ui = Ui::default();
         let app = app_with_output(&"very long diagnostic message\n".repeat(12));
-        for width in [
-            28, 29, 31, 32, 35, 39, 40, 42, 49, 50, 56, 64, 72, 78, 80, 120,
-        ] {
-            for height in 10..=32 {
+        for width in MIN_WIDTH..=100 {
+            for height in MIN_HEIGHT..=33 {
                 let text = render(&mut ui, &app, width, height);
-                assert!(text.contains("▸") && text.contains("● 已接入"));
+                assert!(text.contains("┌") && text.contains("● 已接入"));
+                assert_eq!(text.matches('┌').count(), text.matches('┘').count());
                 assert!(text.contains("[接入") && text.contains("自动重连"));
                 assert!(text.contains("D 展开"));
                 assert!(text.contains("✓"));
